@@ -135,7 +135,7 @@ def _import_mongrelkv():
     return mongrelkv, mk_sec, MongrelKVPage, Qwen4StatePage, CascadeStatePage
 
 
-def _read_regular_file_strict(path_str: str, max_bytes: int, label: str) -> bytes:
+def _read_regular_file_strict(path_str: str, max_bytes: int, label: str, *, check_mode_0600: bool = False) -> bytes:
     if not path_str or "\x00" in path_str:
         raise RequestError(f"mongrel_kv: invalid {label} path")
     flags = (
@@ -152,6 +152,8 @@ def _read_regular_file_strict(path_str: str, max_bytes: int, label: str) -> byte
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise RequestError(f"mongrel_kv: {label} is not a regular file")
+        if check_mode_0600 and os.name == "posix" and (st.st_mode & 0o077) != 0:
+            raise RequestError(f"mongrel_kv: {label} must not be group/world-accessible (chmod 0600)")
         if st.st_size > max_bytes:
             raise RequestError(f"mongrel_kv: {label} exceeds {max_bytes}-byte ceiling")
         with os.fdopen(fd, "rb") as f:
@@ -168,11 +170,15 @@ def _read_regular_file_strict(path_str: str, max_bytes: int, label: str) -> byte
 def _load_hmac_key(config: MongrelKvConfig) -> Optional[bytes]:
     if not config.hmac_key_file:
         return None
-    raw = _read_regular_file_strict(config.hmac_key_file, 65536, "hmac_key_file")
+    raw = _read_regular_file_strict(config.hmac_key_file, 65536, "hmac_key_file", check_mode_0600=True)
     key = raw.rstrip(b"\r\n")
     if not key:
         raise RequestError("mongrel_kv: HMAC key file must not be empty")
     return key
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r} forbidden")
 
 
 def _loads_json_no_dups(text: str) -> Any:
@@ -183,7 +189,7 @@ def _loads_json_no_dups(text: str) -> Any:
                 raise ValueError(f"duplicate JSON key {k!r}")
             out[k] = v
         return out
-    return json.loads(text, object_pairs_hook=_hook)
+    return json.loads(text, object_pairs_hook=_hook, parse_constant=_reject_json_constant)
 
 
 def _load_base_fingerprint(path_str: str, mk_sec: Any) -> dict[str, Any]:
@@ -271,10 +277,40 @@ def _check_disabled_thinking_value(val: Any, name: str) -> None:
     raise RequestError(f"mongrel_kv: {name} must be disabled")
 
 
+def _check_disabled_reasoning_value(reasoning: Any, name: str) -> None:
+    if isinstance(reasoning, Mapping):
+        if not reasoning:
+            raise RequestError(f"mongrel_kv: empty {name} object activates default reasoning and is forbidden")
+        for k, v in reasoning.items():
+            if k == "effort":
+                if not _is_effort_disabled(v):
+                    raise RequestError(f"mongrel_kv: {name}.effort must be disabled when mongrel_kv is active")
+            elif k == "summary":
+                if v is not None and v != "" and (not isinstance(v, str) or v.strip().lower() != "none"):
+                    raise RequestError(f"mongrel_kv: {name}.summary must be disabled when mongrel_kv is active")
+            elif k in ("budget_tokens", "max_tokens", "thinking_budget"):
+                _check_zero_budget(v, f"{name}.{k}")
+            elif v is not None and v is not False:
+                raise RequestError(f"mongrel_kv: {name}.{k} must be disabled when mongrel_kv is active")
+    elif reasoning is not None and not _is_effort_disabled(reasoning):
+        raise RequestError(f"mongrel_kv: {name} must be disabled when mongrel_kv is active")
+
+
+def _check_disabled_output_config_value(oc: Any, name: str) -> None:
+    if oc is None:
+        return
+    if not isinstance(oc, Mapping):
+        raise RequestError(f"mongrel_kv: {name} must be an object")
+    if "effort" in oc and not _is_effort_disabled(oc["effort"]):
+        raise RequestError(f"mongrel_kv: {name}.effort must be none/disabled when mongrel_kv is active")
+
+
 def validate_no_thinking_fields(body: Mapping[str, Any]) -> None:
     """Fail closed (RequestError / HTTP 400) if any thinking, reasoning, or effort field is active."""
     if "enable_thinking" in body and body["enable_thinking"] is not None and body["enable_thinking"] is not False:
         raise RequestError("mongrel_kv: enable_thinking must be false")
+    if "clear_thinking" in body and body["clear_thinking"] is not None and body["clear_thinking"] is not True:
+        raise RequestError("mongrel_kv: clear_thinking must be true or absent when mongrel_kv is active")
     if "preserve_thinking" in body and body["preserve_thinking"] is not None and body["preserve_thinking"] is not False:
         raise RequestError("mongrel_kv: preserve_thinking must be false")
     if "thinking_mode" in body and not _is_effort_disabled(body["thinking_mode"]):
@@ -289,20 +325,22 @@ def validate_no_thinking_fields(body: Mapping[str, Any]) -> None:
             _check_zero_budget(body[bkey], bkey)
     if "thinking" in body:
         _check_disabled_thinking_value(body["thinking"], "thinking")
-    if "output_config" in body and body["output_config"] is not None:
-        oc = body["output_config"]
-        if not isinstance(oc, Mapping):
-            raise RequestError("mongrel_kv: output_config must be an object")
-        if "effort" in oc and not _is_effort_disabled(oc["effort"]):
-            raise RequestError("mongrel_kv: output_config.effort must be none/disabled when mongrel_kv is active")
+    if "output_config" in body:
+        _check_disabled_output_config_value(body["output_config"], "output_config")
     if "chat_template_kwargs" in body and body["chat_template_kwargs"] is not None:
         ctk = body["chat_template_kwargs"]
         if not isinstance(ctk, Mapping):
             raise RequestError("mongrel_kv: chat_template_kwargs must be an object")
         if "enable_thinking" in ctk and ctk["enable_thinking"] is not None and ctk["enable_thinking"] is not False:
             raise RequestError("mongrel_kv: chat_template_kwargs.enable_thinking must be false")
+        if "clear_thinking" in ctk and ctk["clear_thinking"] is not None and ctk["clear_thinking"] is not True:
+            raise RequestError("mongrel_kv: chat_template_kwargs.clear_thinking must be true or absent")
         if "thinking" in ctk:
             _check_disabled_thinking_value(ctk["thinking"], "chat_template_kwargs.thinking")
+        if "reasoning" in ctk:
+            _check_disabled_reasoning_value(ctk["reasoning"], "chat_template_kwargs.reasoning")
+        if "output_config" in ctk:
+            _check_disabled_output_config_value(ctk["output_config"], "chat_template_kwargs.output_config")
         if "preserve_thinking" in ctk and ctk["preserve_thinking"] is not None and ctk["preserve_thinking"] is not False:
             raise RequestError("mongrel_kv: chat_template_kwargs.preserve_thinking must be false")
         if "thinking_mode" in ctk and not _is_effort_disabled(ctk["thinking_mode"]):
@@ -315,21 +353,7 @@ def validate_no_thinking_fields(body: Mapping[str, Any]) -> None:
         for bkey in _BUDGET_KEYS:
             if bkey in ctk:
                 _check_zero_budget(ctk[bkey], f"chat_template_kwargs.{bkey}")
-    reasoning = body.get("reasoning")
-    if isinstance(reasoning, Mapping):
-        for k, v in reasoning.items():
-            if k == "effort":
-                if not _is_effort_disabled(v):
-                    raise RequestError("mongrel_kv: reasoning.effort must be disabled when mongrel_kv is active")
-            elif k == "summary":
-                if v is not None and v != "" and (not isinstance(v, str) or v.strip().lower() != "none"):
-                    raise RequestError("mongrel_kv: reasoning.summary must be disabled when mongrel_kv is active")
-            elif k in ("budget_tokens", "max_tokens", "thinking_budget"):
-                _check_zero_budget(v, f"reasoning.{k}")
-            elif v is not None and v is not False:
-                raise RequestError(f"mongrel_kv: reasoning.{k} must be disabled when mongrel_kv is active")
-    elif reasoning is not None and not _is_effort_disabled(reasoning):
-        raise RequestError("mongrel_kv: reasoning must be disabled when mongrel_kv is active")
+    _check_disabled_reasoning_value(body.get("reasoning"), "reasoning")
 
 
 _check_no_thinking = validate_no_thinking_fields
@@ -621,6 +645,8 @@ def validate_mongrel_kv_request(
         if arch is not None and arch not in ("gemma4", ""):
             raise RequestError(f"mongrel_kv: MKKV pages are unsupported on architecture {arch!r}")
     elif isinstance(page_obj, Qwen4StatePage):
+        if getattr(page_obj.header, "enable_thinking", 0):
+            raise RequestError("mongrel_kv: MHSP header enable_thinking must be 0")
         fmt = "MHSP"
         n_tokens = int(page_obj.envelope.n_pos)
         is_sparse = False

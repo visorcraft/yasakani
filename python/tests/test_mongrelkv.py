@@ -246,12 +246,21 @@ class TestMongrelKvConformanceAndSecurity(unittest.TestCase):
         bb = vectors["security"]["bound_bundle"]
         hmac_file = self.tmp / "hmac.key"
         hmac_file.write_text(bb["hmac_key_utf8"] + "\n", encoding="utf-8")
+        os.chmod(hmac_file, 0o644)
         cfg = mongrelkv.MongrelKvConfig(
             allowed_dirs=(str(self.conf),),
             hmac_key_file=str(hmac_file),
             base_fingerprint_path=str(self.conf / bb["base_fingerprint_path"]),
         )
         bound_sys = "You are a concise, faithful assistant answering from memory."
+        with self.assertRaises(RequestError, msg="0644 HMAC key file must fail closed"):
+            mongrelkv.validate_mongrel_kv_request(
+                {"mongrel_kv": {"page_path": bb["page_path"], "manifest_path": bb["manifest_path"]}},
+                cfg,
+                messages=[{"role": "system", "content": bound_sys}],
+                arch="gemma4",
+            )
+        os.chmod(hmac_file, 0o600)
         plan, salt = mongrelkv.validate_mongrel_kv_request(
             {"mongrel_kv": {
                 "page_path": bb["page_path"],
@@ -731,11 +740,32 @@ class TestMongrelKvHttpEndpoints(unittest.TestCase):
             {"max_thinking_tokens": 128},
             {"effort": "high"},
             {"effort_name": "medium"},
+            {"reasoning": {}},
+            {"clear_thinking": False},
             {"chat_template_kwargs": {"effort": "high"}},
             {"chat_template_kwargs": {"max_thinking_tokens": 64}},
+            {"chat_template_kwargs": {"clear_thinking": False}},
+            {"chat_template_kwargs": {"reasoning": {"effort": "high"}}},
+            {"chat_template_kwargs": {"reasoning": {}}},
+            {"chat_template_kwargs": {"output_config": {"effort": "high"}}},
         ):
             with self.assertRaises(RequestError, msg=f"should reject {bad_field}"):
                 mongrelkv.validate_no_thinking_fields(bad_field)
+
+        # Reject non-standard JSON NaN/Infinity constants in strict JSON parser
+        for bad_json in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}'):
+            with self.assertRaises(ValueError):
+                mongrelkv._loads_json_no_dups(bad_json)
+
+        # MHSP header enable_thinking != 0 fails closed
+        mhsp_raw = bytearray((self.conf / "positive" / "mhsp_v1.mhsp").read_bytes())
+        mhsp_raw[226] = 1
+        with self.assertRaises(RequestError):
+            mongrelkv.validate_mongrel_kv_request(
+                {"mongrel_kv": {"page_b64": base64.b64encode(bytes(mhsp_raw)).decode("ascii")}},
+                mongrelkv.MongrelKvConfig(allow_inline=True),
+                arch="qwen4",
+            )
 
 
 if __name__ == "__main__":

@@ -6531,6 +6531,9 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
 
   const yskn::core::StagedMhspPage& page = staged.mhsp;
   const mk_mhsp_header_t& hdr = page.header;
+  if (hdr.enable_thinking != 0u) {
+    throw std::runtime_error("mongrelkv: MHSP header enable_thinking must be 0");
+  }
   const int32_t n_pos = static_cast<int32_t>(page.envelope.n_pos);
   if (n_pos <= 0 || n_pos > kv_limit_) {
     throw std::runtime_error("mongrelkv: MHSP n_pos out of range or exceeds active KV limit");

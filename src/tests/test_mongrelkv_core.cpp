@@ -450,6 +450,10 @@ void test_official_conformance(const fs::path& conf_dir) {
     req.expected_is_oscar_rv_folded = bb.at("expected_is_oscar_rv_folded").get<bool>();
     StagedMongrelKv staged;
     std::string err;
+    fs::permissions(tmp_key, fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read | fs::perms::others_read,
+                    fs::perm_options::replace);
+    CHECK(!mongrelkv_load_and_stage(bcfg, req, staged, err), "group/world-readable HMAC key file must fail closed");
+    fs::permissions(tmp_key, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
     CHECK(mongrelkv_load_and_stage(bcfg, req, staged, err), "bound bundle load failed: " + err);
 
     MongrelKvRequest bad_sys = req;
@@ -566,6 +570,40 @@ void test_security_adversarial(const fs::path& conf_dir) {
     CHECK(mongrelkv_escape_standard_cache_salt("tenant-a") == "tenant-a", "plain salt preserved");
     CHECK(mongrelkv_escape_standard_cache_salt("mongrelkv:forged") == "standard:mongrelkv:forged",
           "caller mongrelkv: prefix must be escaped");
+    {
+      const std::string nul_forged("mongrelkv:forged\0tail", 21);
+      const std::string esc = mongrelkv_escape_standard_cache_salt(nul_forged);
+      CHECK(esc.rfind("standard:mongrelkv:", 0) == 0 && esc.size() == nul_forged.size() + 9u,
+            "embedded-NUL mongrelkv: salt must be escaped without truncation");
+    }
+
+    // Hybrid MHSP: enable_thinking != 0 AND manifest<->envelope n_pos/family mismatch MUST fail closed!
+    std::vector<uint8_t> valid_mhsp;
+    CHECK(read_all_bytes(conf_dir / "positive" / "mhsp_v1.mhsp", valid_mhsp), "read mhsp_v1.mhsp");
+    {
+      std::vector<uint8_t> bad_th = valid_mhsp;
+      if (bad_th.size() > 226u) bad_th[226u] = 1u;
+      StagedMongrelKv st_th;
+      CHECK(!mongrelkv_stage_wire_bytes(bad_th.data(), bad_th.size(), 0, 0, st_th, err),
+            "MHSP enable_thinking != 0 must fail closed");
+    }
+    {
+      write_all_bytes(allowed / "hyb_bad.mhsp", valid_mhsp.data(), valid_mhsp.size());
+      write_text(allowed / "hyb_bad.manifest.json",
+                 "{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[1,1],"
+                 "\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":1,\"valid_to_ts\":0,"
+                 "\"content_hash\":\"\",\"source_byte_ranges\":[],\"tokenizer_fingerprint\":\"\",\"token_ids\":[],"
+                 "\"byte_token_map\":[],\"embedder_fingerprint\":\"none\",\"representation_kind\":\"hybrid_state_page\","
+                 "\"model_fingerprint\":\"\",\"adapter_fingerprint\":null,\"layer_set\":[0],\"shape\":[1],"
+                 "\"dtype\":\"f16\",\"quantization\":\"f16\",\"position_contract\":\"full_prefix\","
+                 "\"payload_reference\":\"hyb_bad.mhsp\",\"checksum\":\"\",\"n_pos\":999999}");
+      MongrelKvConfig hcfg;
+      hcfg.allowed_dirs.push_back(allowed.string());
+      MongrelKvRequest hreq;
+      hreq.page_path = "hyb_bad.mhsp";
+      StagedMongrelKv hst;
+      CHECK(!mongrelkv_load_and_stage(hcfg, hreq, hst, err), "hybrid manifest n_pos mismatch must fail closed");
+    }
 
     // > 4 MiB .raw sidecar must succeed under 256 MiB ceiling
     write_all_bytes(allowed / "bigraw.mkkv", valid_mkkv.data(), valid_mkkv.size());

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,12 @@
 #include <limits>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace yskn::core {
 namespace {
@@ -45,13 +52,6 @@ void split_parent_and_name(const std::string& path, std::string& dir, std::strin
   }
 }
 
-std::string stem_of(const std::string& path) {
-  const size_t slash = path.find_last_of("/\\");
-  const size_t dot = path.find_last_of('.');
-  if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return path;
-  return path.substr(0, dot);
-}
-
 bool read_file_from_dir(const std::string& dir, const std::string& rel_path, size_t max_bytes,
                         std::vector<uint8_t>& out, mk_status_t& st_out) {
   uint8_t* ptr = nullptr;
@@ -63,6 +63,85 @@ bool read_file_from_dir(const std::string& dir, const std::string& rel_path, siz
   }
   out.assign(ptr, ptr + len);
   std::free(ptr);
+  return true;
+}
+
+bool read_hmac_key_file_strict(const std::string& path, std::string& out_key, std::string& err) {
+  out_key.clear();
+  if (path.empty() || path.find('\0') != std::string::npos) {
+    err = "mongrelkv: invalid empty or NUL-containing HMAC key file path";
+    return false;
+  }
+#if defined(_WIN32)
+  std::string kdir, kname;
+  split_parent_and_name(path, kdir, kname);
+  std::vector<uint8_t> key_bytes;
+  mk_status_t st = MK_OK;
+  if (!read_file_from_dir(kdir.empty() ? "." : kdir, kname, 65536u, key_bytes, st)) {
+    err = std::string("mongrelkv: cannot read HMAC key file (") + mk_status_str(st) + ")";
+    return false;
+  }
+  out_key.assign(key_bytes.begin(), key_bytes.end());
+#else
+  int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+  const int fd = ::open(path.c_str(), flags);
+  if (fd < 0) {
+    err = std::string("mongrelkv: cannot open HMAC key file: ") + std::strerror(errno);
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    const int e = errno;
+    ::close(fd);
+    err = std::string("mongrelkv: fstat failed on HMAC key file: ") + std::strerror(e);
+    return false;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    ::close(fd);
+    err = "mongrelkv: HMAC key file must be a regular non-symlink file";
+    return false;
+  }
+  if ((st.st_mode & 0077) != 0) {
+    ::close(fd);
+    err = "mongrelkv: HMAC key file must not be accessible to group or other (chmod 0600)";
+    return false;
+  }
+  if (st.st_size <= 0 || st.st_size > 65536) {
+    ::close(fd);
+    err = "mongrelkv: HMAC key file size must be in [1, 65536] bytes";
+    return false;
+  }
+  out_key.reserve(static_cast<size_t>(st.st_size));
+  char buf[4096];
+  for (;;) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      const int e = errno;
+      ::close(fd);
+      out_key.clear();
+      err = std::string("mongrelkv: read failed on HMAC key file: ") + std::strerror(e);
+      return false;
+    }
+    if (n == 0) break;
+    if (out_key.size() + static_cast<size_t>(n) > 65536u) {
+      ::close(fd);
+      out_key.clear();
+      err = "mongrelkv: HMAC key file exceeds 64 KiB limit";
+      return false;
+    }
+    out_key.append(buf, static_cast<size_t>(n));
+  }
+  ::close(fd);
+#endif
+  while (!out_key.empty() && (out_key.back() == '\n' || out_key.back() == '\r')) out_key.pop_back();
+  if (out_key.empty()) {
+    err = "mongrelkv: configured HMAC key file is empty";
+    return false;
+  }
   return true;
 }
 
@@ -162,6 +241,11 @@ bool stage_decoded_wire(const uint8_t* raw, size_t raw_len, int64_t pos_offset, 
       mk_mhsp_page_t* p;
       ~Guard() { mk_mhsp_page_free(p); }
     } guard{&page};
+
+    if (page.header.enable_thinking != 0u) {
+      err = "mongrelkv: MHSP header enable_thinking must be 0 (thinking mode forbidden)";
+      return false;
+    }
 
     auto verify_prefix_sha = [&](const int32_t* toks, size_t n_toks, const char* label) -> bool {
       if (!toks || n_toks < page.envelope.n_pos) {
@@ -284,6 +368,12 @@ std::string mongrelkv_compute_cache_salt(const std::string& tenant_id, uint32_t 
 }
 
 std::string mongrelkv_escape_standard_cache_salt(const std::string& caller_salt) {
+  if (has_nul(caller_salt)) {
+    if (caller_salt.rfind("mongrelkv:", 0) == 0) {
+      return "standard:" + caller_salt;
+    }
+    return caller_salt;
+  }
   std::string out(caller_salt.size() + 16u, '\0');
   size_t written = 0u;
   if (mk_escape_standard_cache_salt(caller_salt.c_str(), out.data(), out.size(), &written) != MK_OK) {
@@ -529,24 +619,52 @@ bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg, const MongrelKvRequest
 
   std::string hmac_key = cfg.hmac_key_raw;
   if (!cfg.hmac_key_file.empty()) {
-    std::vector<uint8_t> key_bytes;
-    std::string kdir, kname;
-    split_parent_and_name(cfg.hmac_key_file, kdir, kname);
-    const std::vector<std::string> kroots = kdir.empty() ? cfg.allowed_dirs : std::vector<std::string>{kdir};
-    if (!mongrelkv_read_confined_multi(kroots, kname, 65536u, key_bytes, err)) return false;
-    hmac_key.assign(key_bytes.begin(), key_bytes.end());
-    while (!hmac_key.empty() && (hmac_key.back() == '\n' || hmac_key.back() == '\r')) hmac_key.pop_back();
-    if (hmac_key.empty()) {
-      err = "mongrelkv: configured HMAC key file is empty";
-      return false;
-    }
+    if (!read_hmac_key_file_strict(cfg.hmac_key_file, hmac_key, err)) return false;
   }
 
   std::vector<uint8_t> raw;
-  std::string matched_dir;
+  std::vector<uint8_t> manifest_bytes;
+  std::vector<uint8_t> sidecar_raw;
+  bool has_sidecar_raw = false;
   if (!req.page_path.empty()) {
-    if (!mongrelkv_read_confined_multi(cfg.allowed_dirs, req.page_path, kMongrelKvMaxPageBytes, raw, err,
-                                       &matched_dir)) {
+    if (cfg.allowed_dirs.empty()) {
+      err = "mongrelkv: disk page loading is disabled (--enable-mongrel-kv-dir required)";
+      return false;
+    }
+    if (has_nul(req.page_path)) {
+      err = "mongrelkv: invalid empty or NUL-containing path";
+      return false;
+    }
+    bool found = false;
+    mk_status_t last_st = MK_ERR_IO;
+    for (const std::string& dir : cfg.allowed_dirs) {
+      if (dir.empty()) continue;
+      mk_confined_bundle_t bundle{};
+      const mk_status_t bst = mk_read_confined_bundle(dir.c_str(), req.page_path.c_str(), kMongrelKvMaxPageBytes, &bundle);
+      if (bst == MK_OK) {
+        struct BundleGuard {
+          mk_confined_bundle_t* b;
+          ~BundleGuard() { mk_confined_bundle_free(b); }
+        } bguard{&bundle};
+        raw.assign(bundle.page_bytes, bundle.page_bytes + bundle.page_len);
+        if (bundle.has_manifest && bundle.manifest_json) {
+          manifest_bytes.assign(bundle.manifest_json, bundle.manifest_json + bundle.manifest_len);
+        }
+        if (bundle.has_raw && bundle.raw_bytes) {
+          sidecar_raw.assign(bundle.raw_bytes, bundle.raw_bytes + bundle.raw_len);
+          has_sidecar_raw = true;
+        }
+        found = true;
+        break;
+      }
+      if (bst == MK_ERR_SECURITY || bst == MK_ERR_SIZE_LIMIT || bst == MK_ERR_INVALID_ARG) {
+        err = std::string("mongrelkv: confined bundle rejected (") + mk_status_str(bst) + ")";
+        return false;
+      }
+      last_st = bst;
+    }
+    if (!found) {
+      err = std::string("mongrelkv: page not found in allowlisted directories (") + mk_status_str(last_st) + ")";
       return false;
     }
   } else {
@@ -578,86 +696,41 @@ bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg, const MongrelKvRequest
     }
   }
 
-  std::vector<uint8_t> manifest_bytes;
   if (!req.manifest_path.empty()) {
+    manifest_bytes.clear();
     if (!mongrelkv_read_confined_multi(cfg.allowed_dirs, req.manifest_path, kMongrelKvMaxManifestBytes, manifest_bytes,
                                        err)) {
       return false;
     }
-  } else if (!req.page_path.empty() && !matched_dir.empty()) {
-    const std::string cands[2] = {stem_of(req.page_path) + ".manifest.json", req.page_path + ".manifest.json"};
-    for (const std::string& cand : cands) {
-      mk_status_t st = MK_OK;
-      if (read_file_from_dir(matched_dir, cand, kMongrelKvMaxManifestBytes, manifest_bytes, st)) break;
-      if (st == MK_ERR_SIZE_LIMIT || st == MK_ERR_SECURITY) {
-        err = std::string("mongrelkv: confined manifest read refused (") + mk_status_str(st) + ")";
-        return false;
-      }
-    }
   }
 
   if (!manifest_bytes.empty()) {
+    const mk_format_t det_fmt = mk_detect_format(raw.data(), raw.size());
+    mk_bundle_policy_t bpol{};
+    bpol.check_crc32 = req.expected_crc32.has_value() ? 1 : 0;
+    bpol.expected_crc32 = req.expected_crc32.value_or(0u);
+    bpol.expected_page_sha256 = req.expected_sha256_hex.empty() ? nullptr : req.expected_sha256_hex.c_str();
+    if (!hmac_key.empty()) {
+      bpol.hmac_key = reinterpret_cast<const uint8_t*>(hmac_key.data());
+      bpol.hmac_key_len = hmac_key.size();
+      bpol.require_manifest = 1;
+      bpol.require_checksum = 1;
+    }
+    bpol.is_hybrid_page = (det_fmt == MK_FORMAT_MHSP || det_fmt == MK_FORMAT_CHSP) ? 1 : 0;
+    bpol.check_valid_ts = 1;
+    bpol.current_unix_ts = static_cast<int64_t>(std::time(nullptr));
+
+    const mk_status_t bst = mk_verify_manifest_bundle(
+        raw.data(), raw.size(), manifest_bytes.data(), manifest_bytes.size(),
+        has_sidecar_raw ? sidecar_raw.data() : nullptr, has_sidecar_raw ? sidecar_raw.size() : 0u,
+        has_sidecar_raw ? 1 : 0, &bpol, nullptr);
+    if (bst != MK_OK) {
+      err = std::string("mongrelkv: manifest bundle verification failed (") + mk_status_str(bst) + ")";
+      return false;
+    }
     MongrelKvManifest mf;
     if (!mongrelkv_parse_manifest_json(std::string(manifest_bytes.begin(), manifest_bytes.end()), mf, err)) {
       return false;
-    }
-    const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
-    if (mf.valid_from_ts.has_value() && *mf.valid_from_ts > 0 && now_ts < *mf.valid_from_ts) {
-      err = "mongrelkv: manifest is not yet valid (valid_from_ts)";
-      return false;
-    }
-    if (mf.valid_to_ts.has_value() && *mf.valid_to_ts > 0 && now_ts > *mf.valid_to_ts) {
-      err = "mongrelkv: manifest has expired (valid_to_ts)";
-      return false;
-    }
-    if (!hmac_key.empty()) {
-      const mk_status_t hst = mk_verify_manifest_json_hmac(
-          manifest_bytes.data(), manifest_bytes.size(), reinterpret_cast<const uint8_t*>(hmac_key.data()),
-          hmac_key.size());
-      if (hst != MK_OK) {
-        err = std::string("mongrelkv: manifest HMAC-SHA256 verification failed (") + mk_status_str(hst) + ")";
-        return false;
-      }
-      if (mf.content_hash.empty() || mf.checksum.empty()) {
-        err = "mongrelkv: HMAC-authenticated manifest must bind .raw content_hash and combined checksum";
-        return false;
-      }
-    }
-    if (!mf.content_hash.empty() || !mf.checksum.empty()) {
-      if (req.page_path.empty() || matched_dir.empty()) {
-        err = "mongrelkv: manifest declares content_hash/checksum but .raw sidecar is unavailable";
-        return false;
-      }
-      const std::string raw_path = stem_of(req.page_path) + ".raw";
-      std::vector<uint8_t> sidecar_raw;
-      mk_status_t rst = MK_OK;
-      if (!read_file_from_dir(matched_dir, raw_path, kMongrelKvMaxPageBytes, sidecar_raw, rst)) {
-        err = std::string("mongrelkv: required .raw sidecar missing or refused (") + mk_status_str(rst) + ")";
-        return false;
-      }
-      if (!mf.content_hash.empty()) {
-        uint8_t rdig[MK_SHA256_BYTES];
-        mk_sha256(sidecar_raw.data(), sidecar_raw.size(), rdig);
-        char rhex[MK_SHA256_HEX_LEN + 1];
-        mk_hex_encode(rdig, MK_SHA256_BYTES, rhex);
-        if (!mk_ct_eq_hex32(rhex, mf.content_hash.c_str())) {
-          err = "mongrelkv: .raw sidecar SHA-256 does not match manifest content_hash";
-          return false;
-        }
-      }
-      if (!mf.checksum.empty()) {
-        uint8_t cdig[MK_SHA256_BYTES];
-        if (mk_combined_page_checksum(sidecar_raw.data(), sidecar_raw.size(), raw.data(), raw.size(), cdig) != MK_OK) {
-          err = "mongrelkv: failed computing combined .raw+page checksum";
-          return false;
-        }
-        char chex[MK_SHA256_HEX_LEN + 1];
-        mk_hex_encode(cdig, MK_SHA256_BYTES, chex);
-        if (!mk_ct_eq_hex32(chex, mf.checksum.c_str())) {
-          err = "mongrelkv: combined .raw+page checksum mismatch";
-          return false;
-        }
-      }
     }
     out.manifest = std::move(mf);
   } else if (!hmac_key.empty()) {
@@ -762,7 +835,8 @@ bool mongrelkv_rebase_mkkv_rope(StagedMkkvPage& page, int64_t pos_offset, mk_rop
     params.freq_scale = freq_scale;
     params.has_k_norm_after_rope = has_k_norm_after_rope ? 1 : 0;
     const size_t n_vecs = static_cast<size_t>(page.n_tokens) * page.n_kv_heads;
-    const mk_status_t st = mk_rope_rebase_keys_f32(layer.k_f32.data(), n_vecs, delta_pos, &params);
+    const mk_status_t st =
+        mk_rope_rebase_keys_f32_checked(layer.k_f32.data(), layer.k_f32.size(), n_vecs, delta_pos, &params);
     if (st != MK_OK) {
       err = std::string("mongrelkv: RoPE rebase failed (") + mk_status_str(st) + ")";
       return false;
