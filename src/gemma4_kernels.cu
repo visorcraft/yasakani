@@ -570,7 +570,8 @@ template <int RPB>
 __global__ void __launch_bounds__(64 * RPB) g4_attn_sl_part_kernel(
     const uint16_t* __restrict__ q16, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const int* __restrict__ d_pos, const uint8_t* __restrict__ wk, int M,
-    float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
+    float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc,
+    int swa_skip_lo, int swa_skip_hi) {
   pdl_wait(); pdl_trigger();
   constexpr int TILE = 16;
   constexpr int BTHREADS = 64 * RPB;
@@ -624,10 +625,17 @@ __global__ void __launch_bounds__(64 * RPB) g4_attn_sl_part_kernel(
         const int cnt = min(TILE, k_end - kb);
         for (int i = tid; i < cnt * 32; i += BTHREADS) {
           const int r = i >> 5, c = i & 31;
-          const int slot = (kb + r) & (G4_SW_RING - 1);
-          const size_t src = ((size_t)hk * G4_SW_RING + slot) * 256 + c * 8;
-          *reinterpret_cast<uint4*>(&s_k[r][c * 8]) = *reinterpret_cast<const uint4*>(kc + src);
-          *reinterpret_cast<uint4*>(&s_v[r][c * 8]) = *reinterpret_cast<const uint4*>(vc + src);
+          const int k_abs = kb + r;
+          const bool skip = (swa_skip_hi > swa_skip_lo) && (k_abs >= swa_skip_lo) && (k_abs < swa_skip_hi);
+          if (skip) {
+            *reinterpret_cast<uint4*>(&s_k[r][c * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_v[r][c * 8]) = make_uint4(0u, 0u, 0u, 0u);
+          } else {
+            const int slot = k_abs & (G4_SW_RING - 1);
+            const size_t src = ((size_t)hk * G4_SW_RING + slot) * 256 + c * 8;
+            *reinterpret_cast<uint4*>(&s_k[r][c * 8]) = *reinterpret_cast<const uint4*>(kc + src);
+            *reinterpret_cast<uint4*>(&s_v[r][c * 8]) = *reinterpret_cast<const uint4*>(vc + src);
+          }
         }
         __syncthreads();
 
@@ -635,6 +643,7 @@ __global__ void __launch_bounds__(64 * RPB) g4_attn_sl_part_kernel(
           for (int r = 0; r < cnt; ++r) {
             const int k_abs = kb + r;
             if (qpos - k_abs >= G4_SW) continue;
+            if ((swa_skip_hi > swa_skip_lo) && (k_abs >= swa_skip_lo) && (k_abs < swa_skip_hi)) continue;
 
             const uint4 kw = *reinterpret_cast<const uint4*>(&s_k[r][8 * lane]);
             const uint16_t* kh = reinterpret_cast<const uint16_t*>(&kw);
@@ -787,16 +796,17 @@ __global__ void __launch_bounds__(512) g4_attn_comb_a8_kernel(
 void launch_g4_attn_sl(const uint16_t* q16, const uint16_t* kc, const uint16_t* vc,
                        const int* d_pos, const uint8_t* wk, int M,
                        float* pm, float* pl, float* pacc,
-                       const int8_t* sg_o_in, int8_t* qx, float* alpha, int lo, cudaStream_t st) {
+                       const int8_t* sg_o_in, int8_t* qx, float* alpha, int lo, cudaStream_t st,
+                       int swa_skip_lo, int swa_skip_hi) {
   if (M == 1) {
     launch_k(g4_attn_sl_part_kernel<1>, dim3(G4_SL_KVH, G4_SPLITS_SL, 1), dim3(64), 0, st,
-             q16, kc, vc, d_pos, wk, M, pm, pl, pacc);
+             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, swa_skip_lo, swa_skip_hi);
   } else if (M == 2) {
     launch_k(g4_attn_sl_part_kernel<2>, dim3(G4_SL_KVH, G4_SPLITS_SL, 1), dim3(128), 0, st,
-             q16, kc, vc, d_pos, wk, M, pm, pl, pacc);
+             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, swa_skip_lo, swa_skip_hi);
   } else {
     launch_k(g4_attn_sl_part_kernel<4>, dim3(G4_SL_KVH, G4_SPLITS_SL, (M + 3) / 4), dim3(256), 0, st,
-             q16, kc, vc, d_pos, wk, M, pm, pl, pacc);
+             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, swa_skip_lo, swa_skip_hi);
   }
   launch_k(g4_attn_comb_a8_kernel, dim3(16, M), dim3(512), 0, st,
            pm, pl, pacc, G4_SPLITS_SL, 256, sg_o_in, qx, alpha, lo);

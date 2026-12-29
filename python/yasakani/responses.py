@@ -697,9 +697,12 @@ def parse_request(
     if raw_kw is not None:
         chat_body["chat_template_kwargs"] = dict(raw_kw)
 
-    for key in ("stop", "thinking_budget"):
+    for key in ("stop", "thinking_budget", "mongrel_kv", "cache_salt", "enable_thinking", "thinking", "reasoning"):
         if key in body:
             chat_body[key] = body[key]
+    if body.get("mongrel_kv") is not None:
+        from . import mongrelkv
+        mongrelkv.validate_no_thinking_fields(body)
 
     reasoning_echo = _apply_reasoning(body, chat_body, cfg)
     params = parse_chat_request(chat_body, cfg, images=images, _limits=limits)

@@ -1849,10 +1849,17 @@ class Qwen4Runner:
         """``prepare()`` plus context-limit check raising ``ContextLengthError`` on overflow."""
         prepared = self.prepare(p)
         prompt_ids, in_reasoning = prepared
-        if len(prompt_ids) >= self.engine.max_ctx - CONTEXT_MARGIN:
-            raise context_length_error(len(prompt_ids), self.engine.max_ctx)
+        eff_prompt = len(prompt_ids)
+        mk = getattr(p, "mongrel_kv", None)
+        if mk is not None:
+            pos_off = int(getattr(mk, "pos_offset", 0))
+            if pos_off > len(prompt_ids) - 1:
+                raise RequestError("mongrel_kv.pos_offset exceeds prompt length")
+            eff_prompt = len(prompt_ids) + int(getattr(mk, "n_tokens", 0))
+        if eff_prompt >= self.engine.max_ctx - CONTEXT_MARGIN:
+            raise context_length_error(eff_prompt, self.engine.max_ctx)
         if getattr(p, "min_answer_tokens", 0):
-            answer_aware_budget(p, self.engine.max_ctx - len(prompt_ids), in_reasoning)
+            answer_aware_budget(p, self.engine.max_ctx - eff_prompt, in_reasoning)
         return prepared
 
     def unload_vision(self) -> None:

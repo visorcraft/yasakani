@@ -6514,4 +6514,305 @@ bool EngineQwen4::truncate(int32_t new_pos) {
   return true;
 }
 
+void EngineQwen4::clear_mongrel_kv() {
+  reset();
+}
+
+void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, int32_t* out_n_tokens) {
+  if (staged.format != MK_FORMAT_MHSP) {
+    throw std::runtime_error("mongrelkv: EngineQwen4 supports MHSP v1/v2 hybrid pages only");
+  }
+  if (staged.pos_offset != 0) {
+    throw std::runtime_error("mongrelkv: Qwen4 MHSP pages require pos_offset == 0");
+  }
+  if (loop_.on) {
+    throw std::runtime_error("mongrelkv: Looped-Qwen4 extra passes are not supported for MHSP state hydration");
+  }
+
+  const yskn::core::StagedMhspPage& page = staged.mhsp;
+  const mk_mhsp_header_t& hdr = page.header;
+  const int32_t n_pos = static_cast<int32_t>(page.envelope.n_pos);
+  if (n_pos <= 0 || n_pos > kv_limit_) {
+    throw std::runtime_error("mongrelkv: MHSP n_pos out of range or exceeds active KV limit");
+  }
+
+  // Phase 1: Validate all MHSP geometry fields strictly against EngineQwen4 before touching GPU state.
+  if (static_cast<int>(hdr.hidden) != H_ || static_cast<int>(hdr.n_layers) != L_ ||
+      static_cast<int>(hdr.n_qsa) != n_qsa_base_ || static_cast<int>(hdr.n_gdn) != n_gdn_base_ ||
+      hdr.n_kv_heads != 2u || hdr.head_dim != 256u || hdr.idx_hd != 128u || hdr.idx_kpool != 4u || hdr.hc != 4u ||
+      hdr.gdn_nk != 16u || hdr.gdn_nv != 32u || hdr.gdn_dk != 128u || hdr.gdn_dv != 128u ||
+      hdr.gdn_dconv != 4u || hdr.ple_conv_k < 2u || (hdr.ple_conv_k - 1u) * hdr.ple_ngram != 9u ||
+      (ple_layer_idx_ >= 0 && static_cast<int>(hdr.ple_index) != ple_layer_idx_) ||
+      static_cast<int>(hdr.vocab) != V_) {
+    throw std::runtime_error("mongrelkv: MHSP geometry mismatch with loaded Qwen4 model");
+  }
+
+  std::vector<int> layer_gdn_idx(static_cast<size_t>(L_), -1);
+  std::vector<int> layer_qsa_idx(static_cast<size_t>(L_), -1);
+  for (int l = 0; l < L_; ++l) {
+    layer_gdn_idx[static_cast<size_t>(l)] = layers_[static_cast<size_t>(l)].gdn_idx;
+    layer_qsa_idx[static_cast<size_t>(l)] = layers_[static_cast<size_t>(l)].qsa_idx;
+  }
+  std::vector<const yskn::core::StagedMhspLayer*> gdn_layers;
+  std::vector<const yskn::core::StagedMhspLayer*> qsa_layers;
+  std::string err;
+  if (!yskn::core::mongrelkv_index_qwen4_mhsp_layers(page, layer_gdn_idx, layer_qsa_idx, n_gdn_base_, n_qsa_base_, V_,
+                                                     gdn_layers, qsa_layers, err)) {
+    throw std::runtime_error(err);
+  }
+
+  // Stage GDN recurrent states [n_gdn, 32, 128, 128] (NV, DK, DV) + GDN conv states [n_gdn, 8192, 3].
+  constexpr size_t kGdnSFloats = 32u * 128u * 128u;
+  constexpr size_t kGdnConvFloats = 8192u * 3u;
+  std::vector<float> staged_gdn_s(static_cast<size_t>(n_gdn_base_) * kGdnSFloats, 0.0f);
+  std::vector<float> staged_gdn_conv(static_cast<size_t>(n_gdn_base_) * kGdnConvFloats, 0.0f);
+
+  for (int i = 0; i < n_gdn_base_; ++i) {
+    const yskn::core::StagedMhspLayer& ml = *gdn_layers[static_cast<size_t>(i)];
+    if ((ml.row.presence & MK_MHSP_PRESENCE_GDN) == 0 || (ml.row.presence & MK_MHSP_PRESENCE_CONV) == 0) {
+      throw std::runtime_error("mongrelkv: MHSP GDN layer omits required recurrent or conv state for n_pos > 0");
+    }
+    if (ml.gdn_state.size() != kGdnSFloats || ml.gdn_conv_state.size() != kGdnConvFloats) {
+      throw std::runtime_error("mongrelkv: MHSP GDN state or conv_state element count mismatch");
+    }
+    if (!yskn::core::mongrelkv_mhsp_gdn_state_to_qwen4(
+            ml.gdn_state.data(), 32u, 128u, 128u, staged_gdn_s.data() + static_cast<size_t>(i) * kGdnSFloats, err) ||
+        !yskn::core::mongrelkv_mhsp_gdn_conv_to_qwen4(
+            ml.gdn_conv_state.data(), 3u, 8192u, staged_gdn_conv.data() + static_cast<size_t>(i) * kGdnConvFloats,
+            err)) {
+      throw std::runtime_error(err);
+    }
+  }
+
+  // Stage PLE conv state [8192, 9] + ple_ctx2[2] (left-padded with ple_meta_.eos_id).
+  std::vector<float> staged_ple_conv;
+  if (ple_layer_idx_ >= 0 && layers_[ple_layer_idx_].ple_conv_st != nullptr) {
+    if (!page.ple_conv.empty()) {
+      if (page.ple_conv.size() != 9u * 8192u) {
+        throw std::runtime_error("mongrelkv: MHSP ple_conv dimensions do not match Qwen4 [9, 8192]");
+      }
+      staged_ple_conv.resize(9u * 8192u);
+      if (!yskn::core::mongrelkv_mhsp_ple_conv_to_qwen4(page.ple_conv.data(), 9u, 8192u, staged_ple_conv.data(), err)) {
+        throw std::runtime_error(err);
+      }
+    } else {
+      staged_ple_conv.assign(9u * 8192u, 0.0f);
+    }
+  }
+  int32_t ple_ctx2_new[2] = {ple_meta_.eos_id, ple_meta_.eos_id};
+  if (page.tok_hist.size() >= 2u) {
+    ple_ctx2_new[0] = page.tok_hist[page.tok_hist.size() - 2u];
+    ple_ctx2_new[1] = page.tok_hist[page.tok_hist.size() - 1u];
+  } else if (page.tok_hist.size() == 1u) {
+    ple_ctx2_new[1] = page.tok_hist[0];
+  }
+
+  // Stage QSA KV (both 4-bit RotG4 + exact rotated BF16 sink/ring AND BF16 mode) + FP8 Indexer + tail sum on host.
+  const size_t kv_elems = static_cast<size_t>(n_pos) * 2u * 256u;
+  const size_t n_pool = static_cast<size_t>(n_pos / 4);
+  std::vector<float> k_f32(kv_elems), v_f32(kv_elems);
+
+  struct StagedQsaHost {
+    // BF16 mode
+    std::vector<uint16_t> k_bf16, v_bf16;       // [2, n_pos, 256]
+    // RotG4 mode
+    std::vector<uint8_t> kp, vp;                // [2, n_pos, 128]
+    std::vector<uint64_t> ks, vs;               // [2, n_pos]
+    std::vector<uint16_t> ksink, vsink;         // [2, 16, 256]
+    std::vector<uint16_t> kring, vring;         // [2, 512, 256]
+    std::vector<int32_t> rtag;                  // [512]
+    // FP8 Indexer + running unpooled tail sum
+    std::vector<uint8_t> idx_fp8;               // [n_pool, 128]
+    std::vector<float> idx_sc;                  // [n_pool]
+    std::vector<float> tail_k;                  // [128]
+    int32_t tail_pos0 = 0;
+    int32_t tail_len = 0;
+  };
+  std::vector<StagedQsaHost> staged_qsa(static_cast<size_t>(n_qsa_base_));
+
+  for (int q = 0; q < n_qsa_base_; ++q) {
+    const yskn::core::StagedMhspLayer& ml = *qsa_layers[static_cast<size_t>(q)];
+    if ((ml.row.presence & MK_MHSP_PRESENCE_KV) == 0 || (ml.row.presence & MK_MHSP_PRESENCE_INDEXER) == 0) {
+      throw std::runtime_error("mongrelkv: MHSP QSA layer omits required KV or indexer state for n_pos > 0");
+    }
+    if (ml.row.pool_stride != 4u) {
+      throw std::runtime_error("mongrelkv: YASAKANI Qwen4 QSA indexer requires pool_stride == 4");
+    }
+    if (mk_hybrid_kv_dequantize(ml.k_bytes.data(), ml.k_bytes.size(), hdr.kv_type, page.envelope.n_pos, 2u, 256u,
+                                k_f32.data(), kv_elems) != MK_OK ||
+        mk_hybrid_kv_dequantize(ml.v_bytes.data(), ml.v_bytes.size(), hdr.kv_type, page.envelope.n_pos, 2u, 256u,
+                                v_f32.data(), kv_elems) != MK_OK) {
+      throw std::runtime_error("mongrelkv: failed dequantizing MHSP QSA KV tensor");
+    }
+
+    StagedQsaHost& dst = staged_qsa[static_cast<size_t>(q)];
+    if (!use_rotg4_) {
+      dst.k_bf16.resize(kv_elems);
+      dst.v_bf16.resize(kv_elems);
+      for (int32_t t = 0; t < n_pos; ++t) {
+        for (int h = 0; h < 2; ++h) {
+          const size_t src_off = (static_cast<size_t>(t) * 2u + static_cast<size_t>(h)) * 256u;
+          const size_t dst_off = (static_cast<size_t>(h) * static_cast<size_t>(n_pos) + static_cast<size_t>(t)) * 256u;
+          if (!yskn::core::mongrelkv_pack_qwen4_bf16_256(k_f32.data() + src_off, dst.k_bf16.data() + dst_off, err) ||
+              !yskn::core::mongrelkv_pack_qwen4_bf16_256(v_f32.data() + src_off, dst.v_bf16.data() + dst_off, err)) {
+            throw std::runtime_error(err);
+          }
+        }
+      }
+    } else {
+      dst.kp.resize(2u * static_cast<size_t>(n_pos) * 128u);
+      dst.vp.resize(dst.kp.size());
+      dst.ks.resize(2u * static_cast<size_t>(n_pos));
+      dst.vs.resize(dst.ks.size());
+      dst.ksink.assign(2u * Q4RotG4Layer::kSinks * 256u, 0u);
+      dst.vsink.assign(2u * Q4RotG4Layer::kSinks * 256u, 0u);
+      dst.kring.assign(2u * Q4RotG4Layer::kRing * 256u, 0u);
+      dst.vring.assign(2u * Q4RotG4Layer::kRing * 256u, 0u);
+      dst.rtag.assign(Q4RotG4Layer::kRing, 0);
+      const int32_t ring_begin = std::max<int32_t>(0, n_pos - Q4RotG4Layer::kRing);
+      uint16_t krot_bf[256], vrot_bf[256];
+      for (int32_t t = 0; t < n_pos; ++t) {
+        for (int h = 0; h < 2; ++h) {
+          const size_t src_off = (static_cast<size_t>(t) * 2u + static_cast<size_t>(h)) * 256u;
+          const size_t ht = static_cast<size_t>(h) * static_cast<size_t>(n_pos) + static_cast<size_t>(t);
+          if (!yskn::core::mongrelkv_pack_qwen4_rotg4_256(k_f32.data() + src_off, dst.kp.data() + ht * 128u,
+                                                          dst.ks[ht], krot_bf, err) ||
+              !yskn::core::mongrelkv_pack_qwen4_rotg4_256(v_f32.data() + src_off, dst.vp.data() + ht * 128u,
+                                                          dst.vs[ht], vrot_bf, err)) {
+            throw std::runtime_error(err);
+          }
+          if (t < Q4RotG4Layer::kSinks) {
+            const size_t s_off = (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u;
+            std::memcpy(dst.ksink.data() + s_off, krot_bf, sizeof(krot_bf));
+            std::memcpy(dst.vsink.data() + s_off, vrot_bf, sizeof(vrot_bf));
+          }
+          if (t >= ring_begin) {
+            const int rslot = t & Q4RotG4Layer::kRingMask;
+            const size_t r_off = (static_cast<size_t>(h) * Q4RotG4Layer::kRing + static_cast<size_t>(rslot)) * 256u;
+            std::memcpy(dst.kring.data() + r_off, krot_bf, sizeof(krot_bf));
+            std::memcpy(dst.vring.data() + r_off, vrot_bf, sizeof(vrot_bf));
+            if (h == 0) dst.rtag[static_cast<size_t>(rslot)] = t + 1;
+          }
+        }
+      }
+    }
+
+    if (ml.indexer_pooled_keys.size() != n_pool * 128u) {
+      throw std::runtime_error("mongrelkv: MHSP indexer_pooled_keys length mismatch");
+    }
+    dst.idx_fp8.resize(n_pool * 128u);
+    dst.idx_sc.resize(n_pool);
+    for (size_t g_idx = 0; g_idx < n_pool; ++g_idx) {
+      if (!yskn::core::mongrelkv_pack_qwen4_idx_fp8_128(ml.indexer_pooled_keys.data() + g_idx * 128u,
+                                                        dst.idx_fp8.data() + g_idx * 128u, dst.idx_sc[g_idx], err)) {
+        throw std::runtime_error(err);
+      }
+    }
+    if (!yskn::core::mongrelkv_extract_qwen4_idx_tail(ml.indexer_ring, page.envelope.n_pos, 4u, 128u, dst.tail_k,
+                                                      dst.tail_pos0, dst.tail_len, err)) {
+      throw std::runtime_error(err);
+    }
+  }
+
+  // Phase 2: Atomic GPU commit (reserve KV, sync streams, upload GDN/PLE/QSA/Indexer, reset DFlash2/Hybrid/Logits).
+  reserve_kv(n_pos);
+  ck(cudaStreamSynchronize(st_ple_), "inject_mongrel_kv sync ple");
+  ck(cudaStreamSynchronize(st_), "inject_mongrel_kv sync");
+  ple_stage_busy_ = false;
+  frontier_logits_.invalidate();
+  staged_verify_active_ = false;
+  staged_verify_M_ = 0;
+  staged_verify_pos0_ = 0;
+
+  cudaError_t ce = cudaSuccess;
+  auto h2d = [&](void* dst_dev, const void* src_host, size_t bytes) {
+    if (ce == cudaSuccess && dst_dev && src_host && bytes > 0u) {
+      ce = cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, st_);
+    }
+  };
+  auto dev_zero = [&](void* dst_dev, size_t bytes) {
+    if (ce == cudaSuccess && dst_dev && bytes > 0u) {
+      ce = cudaMemsetAsync(dst_dev, 0, bytes, st_);
+    }
+  };
+
+  if (n_gdn_base_ > 0) {
+    h2d(d_gdn_S_pool_, staged_gdn_s.data(), staged_gdn_s.size() * sizeof(float));
+    h2d(d_gdn_conv_pool_, staged_gdn_conv.data(), staged_gdn_conv.size() * sizeof(float));
+  }
+  if (!staged_ple_conv.empty() && ple_layer_idx_ >= 0 && layers_[ple_layer_idx_].ple_conv_st != nullptr) {
+    h2d(layers_[ple_layer_idx_].ple_conv_st, staged_ple_conv.data(), staged_ple_conv.size() * sizeof(float));
+  }
+  h2d(d_ple_ctx2_, ple_ctx2_new, sizeof(ple_ctx2_new));
+
+  for (auto& lw : layers_) {
+    if (!lw.is_qsa) continue;
+    if (lw.qsa_idx < 0 || lw.qsa_idx >= n_qsa_base_) {
+      throw std::runtime_error("mongrelkv: invalid Qwen4 QSA layer slot index");
+    }
+    const StagedQsaHost& src = staged_qsa[static_cast<size_t>(lw.qsa_idx)];
+    if (!use_rotg4_) {
+      for (int h = 0; h < 2; ++h) {
+        const size_t dst_off = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_) * 256u;
+        const size_t src_off = static_cast<size_t>(h) * static_cast<size_t>(n_pos) * 256u;
+        h2d(lw.k_bf16 + dst_off, src.k_bf16.data() + src_off, static_cast<size_t>(n_pos) * 256u * sizeof(uint16_t));
+        h2d(lw.v_bf16 + dst_off, src.v_bf16.data() + src_off, static_cast<size_t>(n_pos) * 256u * sizeof(uint16_t));
+      }
+    } else {
+      for (int h = 0; h < 2; ++h) {
+        const size_t dst_row = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_);
+        const size_t src_row = static_cast<size_t>(h) * static_cast<size_t>(n_pos);
+        h2d(lw.rotg4.kp + dst_row * 128u, src.kp.data() + src_row * 128u, static_cast<size_t>(n_pos) * 128u);
+        h2d(lw.rotg4.vp + dst_row * 128u, src.vp.data() + src_row * 128u, static_cast<size_t>(n_pos) * 128u);
+        h2d(lw.rotg4.ks + dst_row, src.ks.data() + src_row, static_cast<size_t>(n_pos) * sizeof(uint64_t));
+        h2d(lw.rotg4.vs + dst_row, src.vs.data() + src_row, static_cast<size_t>(n_pos) * sizeof(uint64_t));
+      }
+      h2d(lw.rotg4.ksink, src.ksink.data(), src.ksink.size() * sizeof(uint16_t));
+      h2d(lw.rotg4.vsink, src.vsink.data(), src.vsink.size() * sizeof(uint16_t));
+      h2d(lw.rotg4.kring, src.kring.data(), src.kring.size() * sizeof(uint16_t));
+      h2d(lw.rotg4.vring, src.vring.data(), src.vring.size() * sizeof(uint16_t));
+      h2d(lw.rotg4.rtag, src.rtag.data(), src.rtag.size() * sizeof(int32_t));
+    }
+    if (n_pool > 0u) {
+      h2d(lw.idx_kp_fp8, src.idx_fp8.data(), src.idx_fp8.size());
+      h2d(lw.idx_kp_sc, src.idx_sc.data(), src.idx_sc.size() * sizeof(float));
+    }
+    h2d(lw.idx_tail_k, src.tail_k.data(), 128u * sizeof(float));
+    h2d(lw.idx_tail_pos0, &src.tail_pos0, sizeof(int32_t));
+    h2d(lw.idx_tail_len, &src.tail_len, sizeof(int32_t));
+  }
+
+  // Speculative/MTP/DFlash2 rollback safety: wipe drafter KV rings so stale prior-tenant draft state cannot leak.
+  if (dflash_) {
+    for (int l = 0; l < Q4DFlash2::kLayers; ++l) {
+      dev_zero(dflash_->ring_k(l), Q4DFlash2::kRingBytes);
+      dev_zero(dflash_->ring_v(l), Q4DFlash2::kRingBytes);
+    }
+  }
+  const cudaError_t se = cudaStreamSynchronize(st_);
+  if (ce == cudaSuccess) ce = se;
+  if (ce == cudaSuccess) ce = cudaGetLastError();
+  if (ce != cudaSuccess) {
+    try { reset(); } catch (...) {}
+    throw std::runtime_error(std::string("mongrelkv: CUDA upload failed (engine reset): ") + cudaGetErrorString(ce));
+  }
+
+  pos_ = n_pos;
+  rope_delta_ = 0;
+  ple_ctx2_h_[0] = ple_ctx2_new[0];
+  ple_ctx2_h_[1] = ple_ctx2_new[1];
+  if (dflash_) dflash_->set_kv_pos(0);
+  hybrid_.reset();
+  invalidate_checkpoints();
+  reset_token_history(0);
+  if (!page.tok_hist.empty()) {
+    append_committed_tokens(page.tok_hist.data(), static_cast<int>(page.tok_hist.size()));
+    if (hybrid_.enabled()) {
+      hybrid_.append_tokens(page.tok_hist.data(), static_cast<int>(page.tok_hist.size()));
+    }
+  }
+  trim_kv();
+  if (out_n_tokens) *out_n_tokens = n_pos;
+}
+
 }  // namespace yskn_q4

@@ -13,6 +13,7 @@
 #include "q35.hpp"
 #include "args.hpp"
 #include "core/cancel_token.hpp"
+#include "core/mongrelkv.hpp"
 #include "core/steer_hook.cuh"
 
 #ifndef YSKN_UNLIKELY
@@ -206,6 +207,12 @@ public:
   void capture_rows(int k, int n, float* out);
   void debug_hidden(const int32_t* ids, int n, int upto, int mode, float* out);
 
+  // Two-phase atomic MongrelKV sparse global MKKV v1/v2 injection (FP64 proportional RoPE + 4-bit RotG4 + empty-SWA).
+  void inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, int32_t* out_n_tokens, int32_t* out_swa_sparse);
+  void clear_mongrel_kv();
+  int  swa_skip_lo() const noexcept { return swa_skip_lo_; }
+  int  swa_skip_hi() const noexcept { return swa_skip_hi_; }
+
   // Accessors for gemma4_bdraft.cu
   uint32_t* emb_codes() const { return emb_codes_; }
   int emb_K() const { return emb_K_; }
@@ -234,6 +241,7 @@ private:
   int flags_ = 0, V_ = 262144, H_ = G4_H, LH_ = G4_LH, F_ = G4_FFN, nlayers_ = 60;
   float eps_ = 1e-6f, softcap_ = 30.f, sl_theta_ = 10000.f, gl_theta_ = 1000000.f;
   int max_ctx_ = 8192, pos_ = 0, last_M_ = 0, want_ = 0;
+  int swa_skip_lo_ = 0, swa_skip_hi_ = 0;
   int Mmax_ = 64, HM_ = 16, Pmax_ = 256;
   bool specx_scope_ = false;
   int n_sliding_ = 0, n_global_ = 0;

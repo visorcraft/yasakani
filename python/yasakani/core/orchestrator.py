@@ -90,7 +90,23 @@ def _call_prefill_logits(
     *,
     reset: bool = True,
     visual: Any = None,
+    mongrel_kv: Any = None,
+    cache_salt: str = "",
 ) -> np.ndarray:
+    if mongrel_kv is not None:
+        try:
+            return adapter.prefill_logits(
+                prompt_ids, reset=reset, visual=visual, mongrel_kv=mongrel_kv, cache_salt=cache_salt
+            )  # type: ignore[call-arg]
+        except TypeError:
+            return adapter.prefill_logits(
+                prompt_ids, reset=reset, visual=visual, mongrel_kv=mongrel_kv
+            )  # type: ignore[call-arg]
+    if cache_salt:
+        try:
+            return adapter.prefill_logits(prompt_ids, reset=reset, visual=visual, cache_salt=cache_salt)  # type: ignore[call-arg]
+        except TypeError:
+            pass
     try:
         return adapter.prefill_logits(prompt_ids, reset=reset, visual=visual)
     except TypeError:
@@ -244,16 +260,23 @@ class TurnOrchestrator:
         prepared = self.prepare(norm_params)
         max_ctx = int(self.adapter.max_ctx)
         n_prompt = int(len(prepared.prompt_ids))
+        mk = getattr(params, "mongrel_kv", None)
+        eff_prompt = n_prompt
+        if mk is not None:
+            pos_off = int(getattr(mk, "pos_offset", 0))
+            if pos_off > n_prompt - 1:
+                raise RequestError("mongrel_kv.pos_offset exceeds prompt length")
+            eff_prompt = n_prompt + int(getattr(mk, "n_tokens", 0))
         usable = max_ctx - self.context_margin
         if self.min_output_room > 0 or self.min_tool_output_room > 0:
-            room = usable - n_prompt
+            room = usable - eff_prompt
             want = max(1, int(params.max_tokens))
             floor = self.min_tool_output_room if params.tools else self.min_output_room
             min_room = min(want, floor, max(1, usable // 4)) if floor > 0 else min(want, max(1, usable // 4))
             if room < min_room:
-                raise context_length_error(n_prompt, max_ctx)
+                raise context_length_error(eff_prompt, max_ctx)
         else:
-            if n_prompt >= usable:
+            if eff_prompt >= usable:
                 vis = prepared.visual
                 imgs = getattr(vis, "images", ()) if vis is not None else ()
                 if imgs:
@@ -261,9 +284,9 @@ class TurnOrchestrator:
                     raise ContextLengthError(
                         "the input is too long: %d tokens (%d of them image tokens of %d image%s) exceeds the "
                         "model's maximum context length of %d tokens (input, thinking and answer together)"
-                        % (n_prompt, img_toks, len(imgs), "" if len(imgs) == 1 else "s", max_ctx)
+                        % (eff_prompt, img_toks, len(imgs), "" if len(imgs) == 1 else "s", max_ctx)
                     )
-                raise context_length_error(n_prompt, max_ctx)
+                raise context_length_error(eff_prompt, max_ctx)
         return prepared
 
     def close(self) -> None:
@@ -430,6 +453,21 @@ class TurnOrchestrator:
                 except Exception:
                     if exc_info[0] is None:
                         raise
+            # 4. Always wipe injected MongrelKV state on turn completion/error so zero state leaks across tenants.
+            if getattr(params, "mongrel_kv", None) is not None:
+                clr = getattr(adapter, "clear_mongrel_kv", None)
+                if callable(clr):
+                    try:
+                        clr()
+                    except Exception:
+                        if exc_info[0] is None:
+                            raise
+                else:
+                    try:
+                        adapter.reset()
+                    except Exception:
+                        if exc_info[0] is None:
+                            raise
             # 3. Unload on-demand Vision Tower when auto_unload is enabled
             if self.vision is not None and getattr(self.vision, "auto_unload", False):
                 raw = getattr(adapter, "raw_engine", adapter)
@@ -707,7 +745,18 @@ class TurnOrchestrator:
                     init_constraint = self.dialect.initial_constraint(prep, params)
                     need_logits = bool(init_constraint is not None or sampler.temperature > 0.0)
                     t0 = self.clock()
-                    pre_res = adapter.prefill(prompt, visual=prep.visual, want_logits=need_logits)
+                    mk_plan = getattr(params, "mongrel_kv", None)
+                    mk_salt = getattr(params, "cache_salt", "")
+                    if mk_plan is not None or mk_salt:
+                        pre_res = adapter.prefill(  # type: ignore[call-arg]
+                            prompt,
+                            visual=prep.visual,
+                            want_logits=need_logits,
+                            mongrel_kv=mk_plan,
+                            cache_salt=mk_salt,
+                        )
+                    else:
+                        pre_res = adapter.prefill(prompt, visual=prep.visual, want_logits=need_logits)
                     pre_ms = (self.clock() - t0) * 1000.0
                     usage.prefill_ms += pre_ms
                     if usage.prompt_ms == 0.0:
@@ -1110,7 +1159,19 @@ class TurnOrchestrator:
                             internal_cancel_ans[0] = True
                             adapter.cancel()
 
-                    r1 = adapter.generate_batch(prompt, max_new, stop_ids=stops_arg, on_tokens=on_tok_ans)
+                    mk_plan = getattr(params, "mongrel_kv", None)
+                    mk_salt = getattr(params, "cache_salt", "")
+                    if mk_plan is not None or mk_salt:
+                        r1 = adapter.generate_batch(  # type: ignore[call-arg]
+                            prompt,
+                            max_new,
+                            stop_ids=stops_arg,
+                            on_tokens=on_tok_ans,
+                            mongrel_kv=mk_plan,
+                            cache_salt=mk_salt,
+                        )
+                    else:
+                        r1 = adapter.generate_batch(prompt, max_new, stop_ids=stops_arg, on_tokens=on_tok_ans)
                     if internal_cancel_ans[0] and not (cancel_cb is not None and cancel_cb()):
                         adapter.clear_cancel()
                     elif r1.finish == "cancelled" or self._is_cancelled(adapter, cancel_cb):
@@ -1523,8 +1584,10 @@ class TurnOrchestrator:
                     logits = _call_prefill_logits(
                         adapter,
                         constrained_prefix,
-                        reset=bool(is_batch),
+                        reset=bool(is_batch or getattr(params, "mongrel_kv", None) is not None),
                         visual=prep.visual,
+                        mongrel_kv=getattr(params, "mongrel_kv", None),
+                        cache_salt=getattr(params, "cache_salt", ""),
                     )
                     logits_active = True
                     pre_ms = (self.clock() - t0) * 1000.0
@@ -1762,8 +1825,10 @@ class TurnOrchestrator:
                     logits = _call_prefill_logits(
                         adapter,
                         fb_seq,
-                        reset=bool(is_batch),
+                        reset=bool(is_batch or getattr(params, "mongrel_kv", None) is not None),
                         visual=prep.visual,
+                        mongrel_kv=getattr(params, "mongrel_kv", None),
+                        cache_salt=getattr(params, "cache_salt", ""),
                     )
                     logits_active = True
                     pre_ms = (self.clock() - t0) * 1000.0

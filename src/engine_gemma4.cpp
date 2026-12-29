@@ -491,6 +491,11 @@ static void check_state_cuda(cudaError_t status, const char* where) {
 
 void EngineGemma4::reset() {
   check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::reset");
+  if (swa_skip_lo_ != 0 || swa_skip_hi_ != 0) {
+    swa_skip_lo_ = 0;
+    swa_skip_hi_ = 0;
+    drop_graphs();
+  }
   snap_drop();
   live_drop();
   pos_ = 0; last_M_ = 0; wk_set_ = false; ++sh_epoch_;
@@ -644,7 +649,8 @@ void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool 
                             reinterpret_cast<long long*>(Y.v.part), us_, Y.q.tau, Y.k.tau, Y.v.tau,
                             Y.q.signs_out, Y.k.signs_out, Y.v.signs_out, Y.qn, Y.kn, eps_,
                             inv_sl_, d_pos_, wk, M, q16_, Y.kc, Y.vc, st_);
-      launch_g4_attn_sl(q16_, Y.kc, Y.vc, d_pos_, wk, M, pm_, pl_, pacc_, Y.o.signs_in, qx_, alpha_, lo, st_);
+      launch_g4_attn_sl(q16_, Y.kc, Y.vc, d_pos_, wk, M, pm_, pl_, pacc_, Y.o.signs_in, qx_, alpha_, lo, st_,
+                        swa_skip_lo_, swa_skip_hi_);
     } else {
       gemv_xsm({&Y.q, &Y.k}, M);
       launch_g4_qkv_gl_post(reinterpret_cast<long long*>(Y.q.part), reinterpret_cast<long long*>(Y.k.part),
@@ -1904,6 +1910,217 @@ int EngineGemma4::bdraft_cands(int32_t* ids, float* vals) {
   if (ids) cudaMemcpy(ids, bdr_.tidx, BDR_J * 16 * 4, cudaMemcpyDeviceToHost);
   if (vals) cudaMemcpy(vals, bdr_.tval, BDR_J * 16 * 4, cudaMemcpyDeviceToHost);
   return BDR_J;
+}
+
+void EngineGemma4::clear_mongrel_kv() {
+  if (swa_skip_lo_ != 0 || swa_skip_hi_ != 0) {
+    swa_skip_lo_ = 0;
+    swa_skip_hi_ = 0;
+    drop_graphs();
+  }
+}
+
+void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
+                                     int32_t* out_n_tokens, int32_t* out_swa_sparse) {
+  if (staged.format != MK_FORMAT_MKKV) {
+    throw std::runtime_error("mongrelkv: EngineGemma4 supports MKKV v1/v2 pages only");
+  }
+  const int64_t pos0 = staged.pos_offset;
+  const int64_t n_tok = static_cast<int64_t>(staged.mkkv.n_tokens);
+  if (pos0 < 0 || n_tok <= 0 || pos0 != static_cast<int64_t>(pos_) || pos0 + n_tok > static_cast<int64_t>(max_ctx_)) {
+    throw std::runtime_error("mongrelkv: Gemma 4 MKKV pos_offset must equal current position and fit within max_ctx");
+  }
+
+  // Phase 1: Validate geometry, full global coverage, all-or-nothing SWA coverage,
+  // rebase FP64 proportional RoPE, and pack native 4-bit RotG4 + BF16 on host.
+  yskn::core::StagedMkkvPage work = staged.mkkv;
+  std::vector<bool> model_layer_is_global(static_cast<size_t>(nlayers_), false);
+  for (int l = 0; l < nlayers_; ++l) {
+    model_layer_is_global[static_cast<size_t>(l)] = L_[static_cast<size_t>(l)].global;
+  }
+  bool any_swa_in_page = false;
+  bool any_uncovered_swa = false;
+  std::string err;
+  if (!yskn::core::mongrelkv_validate_gemma4_coverage(
+          work, model_layer_is_global, static_cast<uint16_t>(G4_GL_KVH), static_cast<uint16_t>(G4_GL_HD),
+          static_cast<uint16_t>(G4_SL_KVH), static_cast<uint16_t>(G4_SL_HD), any_swa_in_page, any_uncovered_swa,
+          err)) {
+    throw std::runtime_error(err);
+  }
+  work.has_local_swa_layers = any_swa_in_page;
+
+  // Proportional RoPE on Gemma 4 31B global layers: partial_rotary_factor = 0.25 -> rope_dim = 128 out of 512.
+  if (!yskn::core::mongrelkv_rebase_mkkv_rope(work, pos0, MK_ROPE_PROPORTIONAL, /*rope_dim=*/128u,
+                                              static_cast<double>(gl_theta_), 1.0,
+                                              /*has_k_norm_after_rope=*/false, /*yarn_ext_factor=*/0.0, err)) {
+    throw std::runtime_error(err);
+  }
+
+  struct PackedGlobalLayer {
+    int lid = 0;
+    // Per head h in [0, G4_GL_KVH): contiguous [n_tok, 256] payload bytes, [n_tok, 8] uint16 scales, [n_tok, 512] bf16
+    std::vector<uint8_t> kp, vp;
+    std::vector<uint16_t> kps, vps;
+    std::vector<uint16_t> kbf, vbf;
+  };
+  struct PackedSwaLayer {
+    int lid = 0;
+    std::vector<uint16_t> kbf, vbf;  // [G4_SL_KVH, n_tok, 256]
+  };
+  std::vector<PackedGlobalLayer> packed_gl;
+  std::vector<PackedSwaLayer> packed_sl;
+
+  for (const yskn::core::StagedMkkvLayer& lv : work.layers) {
+    const int lid = static_cast<int>(lv.layer_id);
+    if (L_[static_cast<size_t>(lid)].global) {
+      PackedGlobalLayer pl;
+      pl.lid = lid;
+      pl.kp.resize(static_cast<size_t>(G4_GL_KVH) * static_cast<size_t>(n_tok) * 256u);
+      pl.vp.resize(pl.kp.size());
+      pl.kps.resize(static_cast<size_t>(G4_GL_KVH) * static_cast<size_t>(n_tok) * 8u);
+      pl.vps.resize(pl.kps.size());
+      pl.kbf.resize(static_cast<size_t>(G4_GL_KVH) * static_cast<size_t>(n_tok) * 512u);
+      pl.vbf.resize(pl.kbf.size());
+      for (int64_t t = 0; t < n_tok; ++t) {
+        for (int h = 0; h < G4_GL_KVH; ++h) {
+          const size_t src = (static_cast<size_t>(t) * G4_GL_KVH + static_cast<size_t>(h)) * 512u;
+          const size_t ht = static_cast<size_t>(h) * static_cast<size_t>(n_tok) + static_cast<size_t>(t);
+          if (!yskn::core::mongrelkv_pack_gemma4_rotg4_512(
+                  lv.k_f32.data() + src, pl.kp.data() + ht * 256u, pl.kps.data() + ht * 8u,
+                  pl.kbf.data() + ht * 512u, err) ||
+              !yskn::core::mongrelkv_pack_gemma4_rotg4_512(
+                  lv.v_f32.data() + src, pl.vp.data() + ht * 256u, pl.vps.data() + ht * 8u,
+                  pl.vbf.data() + ht * 512u, err)) {
+            throw std::runtime_error(err);
+          }
+        }
+      }
+      packed_gl.push_back(std::move(pl));
+    } else {
+      PackedSwaLayer sl;
+      sl.lid = lid;
+      sl.kbf.resize(static_cast<size_t>(G4_SL_KVH) * static_cast<size_t>(n_tok) * 256u);
+      sl.vbf.resize(sl.kbf.size());
+      for (int64_t t = 0; t < n_tok; ++t) {
+        for (int h = 0; h < G4_SL_KVH; ++h) {
+          const size_t src = (static_cast<size_t>(t) * G4_SL_KVH + static_cast<size_t>(h)) * 256u;
+          const size_t ht = static_cast<size_t>(h) * static_cast<size_t>(n_tok) + static_cast<size_t>(t);
+          if (!yskn::core::mongrelkv_pack_qwen4_bf16_256(lv.k_f32.data() + src, sl.kbf.data() + ht * 256u, err) ||
+              !yskn::core::mongrelkv_pack_qwen4_bf16_256(lv.v_f32.data() + src, sl.vbf.data() + ht * 256u, err)) {
+            throw std::runtime_error(err);
+          }
+        }
+      }
+      packed_sl.push_back(std::move(sl));
+    }
+  }
+
+  // Phase 2: Atomic GPU commit (reset speculative drafter/snapshots, upload RotG4 + exact BF16 sink/ring, set SWA skip).
+  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::inject_mongrel_kv sync");
+  snap_drop();
+  live_drop();
+  last_M_ = 0;
+  wk_set_ = false;
+  ++sh_epoch_;
+  if (bdr_.on) {
+    for (int i = 0; i < 5; ++i) {
+      check_state_cuda(cudaMemsetAsync(bdr_.rk[i], 0, (size_t)16 * 2048 * 256 * 2, st_), "inject clear bdr rk");
+      check_state_cuda(cudaMemsetAsync(bdr_.rv[i], 0, (size_t)16 * 2048 * 256 * 2, st_), "inject clear bdr rv");
+    }
+  }
+
+  for (const PackedGlobalLayer& pl : packed_gl) {
+    G4Layer& Y = L_[static_cast<size_t>(pl.lid)];
+    for (int h = 0; h < G4_GL_KVH; ++h) {
+      const size_t dst_row0 = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_) + static_cast<size_t>(pos0);
+      const size_t src_row0 = static_cast<size_t>(h) * static_cast<size_t>(n_tok);
+      check_state_cuda(cudaMemcpyAsync(Y.kp + dst_row0 * 256u, pl.kp.data() + src_row0 * 256u,
+                                       static_cast<size_t>(n_tok) * 256u, cudaMemcpyHostToDevice, st_),
+                       "inject g4 kp");
+      check_state_cuda(cudaMemcpyAsync(Y.vp + dst_row0 * 256u, pl.vp.data() + src_row0 * 256u,
+                                       static_cast<size_t>(n_tok) * 256u, cudaMemcpyHostToDevice, st_),
+                       "inject g4 vp");
+      check_state_cuda(cudaMemcpyAsync(Y.kps + dst_row0 * 8u, pl.kps.data() + src_row0 * 8u,
+                                       static_cast<size_t>(n_tok) * 8u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
+                       "inject g4 kps");
+      check_state_cuda(cudaMemcpyAsync(Y.vps + dst_row0 * 8u, pl.vps.data() + src_row0 * 8u,
+                                       static_cast<size_t>(n_tok) * 8u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
+                       "inject g4 vps");
+      // Exact BF16 sink sidecar for positions < G4_ROTG4_SINK (16)
+      const int64_t sink_hi = std::min<int64_t>(pos0 + n_tok, G4_ROTG4_SINK);
+      if (pos0 < sink_hi) {
+        const size_t n_sink = static_cast<size_t>(sink_hi - pos0);
+        const size_t sdst = (static_cast<size_t>(h) * G4_ROTG4_SINK_CAP + static_cast<size_t>(pos0)) * 512u;
+        check_state_cuda(cudaMemcpyAsync(Y.ksink + sdst, pl.kbf.data() + src_row0 * 512u,
+                                         n_sink * 512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
+                         "inject g4 ksink");
+        check_state_cuda(cudaMemcpyAsync(Y.vsink + sdst, pl.vbf.data() + src_row0 * 512u,
+                                         n_sink * 512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
+                         "inject g4 vsink");
+      }
+      // Exact BF16 recent-window ring (last min(n_tok, G4_ROTG4_RING_CAP) positions)
+      const int64_t ring_start = std::max<int64_t>(pos0, pos0 + n_tok - G4_ROTG4_RING_CAP);
+      for (int64_t p = ring_start; p < pos0 + n_tok; ++p) {
+        const size_t t_rel = static_cast<size_t>(p - pos0);
+        const size_t rslot = static_cast<size_t>(p % G4_ROTG4_RING_CAP);
+        const size_t rdst = (static_cast<size_t>(h) * G4_ROTG4_RING_CAP + rslot) * 512u;
+        check_state_cuda(cudaMemcpyAsync(Y.kring + rdst, pl.kbf.data() + (src_row0 + t_rel) * 512u,
+                                         512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
+                         "inject g4 kring");
+        check_state_cuda(cudaMemcpyAsync(Y.vring + rdst, pl.vbf.data() + (src_row0 + t_rel) * 512u,
+                                         512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
+                         "inject g4 vring");
+      }
+    }
+  }
+
+  for (const PackedSwaLayer& sl : packed_sl) {
+    G4Layer& Y = L_[static_cast<size_t>(sl.lid)];
+    for (int h = 0; h < G4_SL_KVH; ++h) {
+      const size_t src_row0 = static_cast<size_t>(h) * static_cast<size_t>(n_tok);
+      const int64_t t_begin = std::max<int64_t>(0, n_tok - G4_SW_RING);
+      for (int64_t t = t_begin; t < n_tok; ++t) {
+        const size_t slot = static_cast<size_t>((pos0 + t) & (G4_SW_RING - 1));
+        const size_t dst = (static_cast<size_t>(h) * G4_SW_RING + slot) * 256u;
+        check_state_cuda(cudaMemcpyAsync(Y.kc + dst, sl.kbf.data() + (src_row0 + static_cast<size_t>(t)) * 256u,
+                                         256u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
+                         "inject g4 swa kc");
+        check_state_cuda(cudaMemcpyAsync(Y.vc + dst, sl.vbf.data() + (src_row0 + static_cast<size_t>(t)) * 256u,
+                                         256u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
+                         "inject g4 swa vc");
+      }
+    }
+  }
+
+  // Empty-SWA hygiene (spec/MKKV-v2.md §7): zero uncovered SWA slots and activate exact kernel skip range.
+  const int new_skip_lo = any_uncovered_swa ? static_cast<int>(pos0) : 0;
+  const int new_skip_hi = any_uncovered_swa ? static_cast<int>(pos0 + n_tok) : 0;
+  if (any_uncovered_swa) {
+    const int64_t clear_n = std::min<int64_t>(n_tok, G4_SW_RING);
+    for (int l = 0; l < nlayers_; ++l) {
+      if (L_[static_cast<size_t>(l)].global) continue;
+      G4Layer& Y = L_[static_cast<size_t>(l)];
+      for (int h = 0; h < G4_SL_KVH; ++h) {
+        for (int64_t t = 0; t < clear_n; ++t) {
+          const size_t slot = static_cast<size_t>((pos0 + t) & (G4_SW_RING - 1));
+          const size_t dst = (static_cast<size_t>(h) * G4_SW_RING + slot) * 256u;
+          check_state_cuda(cudaMemsetAsync(Y.kc + dst, 0, 256u * sizeof(uint16_t), st_), "inject clear swa kc");
+          check_state_cuda(cudaMemsetAsync(Y.vc + dst, 0, 256u * sizeof(uint16_t), st_), "inject clear swa vc");
+        }
+      }
+    }
+  }
+  if (new_skip_lo != swa_skip_lo_ || new_skip_hi != swa_skip_hi_) {
+    swa_skip_lo_ = new_skip_lo;
+    swa_skip_hi_ = new_skip_hi;
+    drop_graphs();
+  }
+
+  pos_ = static_cast<int>(pos0 + n_tok);
+  launch_set_int(d_pos_, pos_, st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::inject_mongrel_kv finish");
+  if (out_n_tokens) *out_n_tokens = static_cast<int32_t>(n_tok);
+  if (out_swa_sparse) *out_swa_sparse = any_uncovered_swa ? 1 : 0;
 }
 
 }  // namespace yskn

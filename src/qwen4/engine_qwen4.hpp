@@ -3,6 +3,7 @@
 #pragma once
 
 #include "q4_state_blob.hpp"
+#include "../core/mongrelkv.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1438,6 +1439,7 @@ struct Q4StateBadCall : std::runtime_error { using std::runtime_error::runtime_e
 #include "q4_vision.hpp"
 #include "q4_loop.hpp"
 #include "q4_state_blob.hpp"
+#include "../core/mongrelkv.hpp"
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "q4_kv_vmm.hpp"
 #endif
@@ -1667,6 +1669,10 @@ class EngineQwen4 {
   uint64_t state_save(void* host, uint64_t cap);
   void state_restore(const void* host, uint64_t n);
   uint64_t instance_id() const { return instance_id_; }
+
+  // Two-phase atomic MongrelKV MHSP v1/v2 hybrid state hydration (GDN + QSA RotG4/BF16 + FP8 Indexer + PLE + MTP/DFlash2 rollback).
+  void inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, int32_t* out_n_tokens);
+  void clear_mongrel_kv();
 
   void request_cancel() noexcept { cancel_token_.request(); }
   void clear_cancel() noexcept { cancel_token_.clear(); }
