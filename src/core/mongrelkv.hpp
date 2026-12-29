@@ -47,6 +47,8 @@ struct MongrelKvManifest {
   std::optional<bool> is_oscar_rv_folded;
   bool has_base_fingerprint = false;
   int64_t captured_token_origin = 0;
+  std::optional<int64_t> valid_from_ts;
+  std::optional<int64_t> valid_to_ts;
   std::string hmac_sha256;
 };
 

@@ -584,6 +584,29 @@ void test_security_adversarial(const fs::path& conf_dir) {
     req.manifest_path = "bigraw.manifest.json";
     StagedMongrelKv staged;
     CHECK(mongrelkv_load_and_stage(cfg, req, staged, err), "5 MiB .raw sidecar must load: " + err);
+
+    // Manifest valid_from_ts / valid_to_ts enforcement on C++ load path (0 = unbounded)
+    auto make_ts_mf = [](int64_t vfrom, int64_t vto) {
+      return "{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[1,1],"
+             "\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":" +
+             std::to_string(vfrom) + ",\"valid_to_ts\":" + std::to_string(vto) +
+             ",\"content_hash\":\"\",\"source_byte_ranges\":[[0,1]],"
+             "\"tokenizer_fingerprint\":\"tok\",\"token_ids\":[1],\"byte_token_map\":[[0,0]],"
+             "\"embedder_fingerprint\":\"none\",\"representation_kind\":\"mongrel_kv\","
+             "\"model_fingerprint\":\"mod\",\"adapter_fingerprint\":null,\"layer_set\":[5],"
+             "\"shape\":[1,1,1],\"dtype\":\"mixed_v2\",\"quantization\":\"mixed_v2\","
+             "\"position_contract\":\"rope_delta\",\"payload_reference\":\"ts_page.mkkv\",\"checksum\":\"\"}";
+    };
+    write_all_bytes(allowed / "ts_page.mkkv", valid_mkkv.data(), valid_mkkv.size());
+    MongrelKvRequest ts_req;
+    ts_req.page_path = "ts_page.mkkv";
+    write_text(allowed / "ts_page.manifest.json", make_ts_mf(1, 1000));
+    CHECK(!mongrelkv_load_and_stage(cfg, ts_req, staged, err), "expired valid_to_ts must fail closed");
+    write_text(allowed / "ts_page.manifest.json", make_ts_mf(4102444800LL, 0));
+    CHECK(!mongrelkv_load_and_stage(cfg, ts_req, staged, err), "future valid_from_ts must fail closed");
+    write_text(allowed / "ts_page.manifest.json", make_ts_mf(1, 0));
+    CHECK(mongrelkv_load_and_stage(cfg, ts_req, staged, err),
+          "unbounded valid_to_ts == 0 must succeed: " + err);
   }
 
   fs::remove_all(tmp, ec);

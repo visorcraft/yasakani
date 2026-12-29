@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <string>
 #include <vector>
@@ -415,6 +416,8 @@ bool mongrelkv_parse_manifest_json(const std::string& text, MongrelKvManifest& o
     return false;
   }
   if (m.has_captured_token_origin) out.captured_token_origin = static_cast<int64_t>(m.captured_token_origin);
+  out.valid_from_ts = m.valid_from_ts;
+  out.valid_to_ts = m.valid_to_ts;
   if (m.has_base_fingerprint) {
     if (!m.base_fingerprint.has_vo_basis_sha256 || !m.base_fingerprint.has_is_oscar_rv_folded ||
         !normalize_hex64(mk_str_to_string(m.base_fingerprint.vo_basis_sha256), out.vo_basis_sha256)) {
@@ -596,6 +599,15 @@ bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg, const MongrelKvRequest
   if (!manifest_bytes.empty()) {
     MongrelKvManifest mf;
     if (!mongrelkv_parse_manifest_json(std::string(manifest_bytes.begin(), manifest_bytes.end()), mf, err)) {
+      return false;
+    }
+    const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+    if (mf.valid_from_ts.has_value() && *mf.valid_from_ts > 0 && now_ts < *mf.valid_from_ts) {
+      err = "mongrelkv: manifest is not yet valid (valid_from_ts)";
+      return false;
+    }
+    if (mf.valid_to_ts.has_value() && *mf.valid_to_ts > 0 && now_ts > *mf.valid_to_ts) {
+      err = "mongrelkv: manifest has expired (valid_to_ts)";
       return false;
     }
     if (!hmac_key.empty()) {

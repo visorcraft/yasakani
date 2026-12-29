@@ -234,6 +234,7 @@ _BUDGET_KEYS = (
     "thinking_budget",
     "thinking_budget_tokens",
     "thinking_token_budget",
+    "max_thinking_tokens",
     "reasoning_budget",
     "reasoning_budget_tokens",
     "reasoning_max_tokens",
@@ -280,6 +281,9 @@ def validate_no_thinking_fields(body: Mapping[str, Any]) -> None:
         raise RequestError("mongrel_kv: thinking_mode must be disabled")
     if "reasoning_effort" in body and not _is_effort_disabled(body["reasoning_effort"]):
         raise RequestError("mongrel_kv: reasoning_effort must be none/disabled")
+    for ekey in ("effort", "effort_name"):
+        if ekey in body and not _is_effort_disabled(body[ekey]):
+            raise RequestError(f"mongrel_kv: {ekey} must be none/disabled")
     for bkey in _BUDGET_KEYS:
         if bkey in body:
             _check_zero_budget(body[bkey], bkey)
@@ -305,6 +309,9 @@ def validate_no_thinking_fields(body: Mapping[str, Any]) -> None:
             raise RequestError("mongrel_kv: chat_template_kwargs.thinking_mode must be disabled")
         if "reasoning_effort" in ctk and not _is_effort_disabled(ctk["reasoning_effort"]):
             raise RequestError("mongrel_kv: chat_template_kwargs.reasoning_effort must be none/disabled")
+        for ekey in ("effort", "effort_name"):
+            if ekey in ctk and not _is_effort_disabled(ctk[ekey]):
+                raise RequestError(f"mongrel_kv: chat_template_kwargs.{ekey} must be none/disabled")
         for bkey in _BUDGET_KEYS:
             if bkey in ctk:
                 _check_zero_budget(ctk[bkey], f"chat_template_kwargs.{bkey}")

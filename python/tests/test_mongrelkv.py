@@ -511,7 +511,7 @@ class TestMongrelKvHttpEndpoints(unittest.TestCase):
             self.state.sched = None
 
     def test_round2_security_and_adapter_regressions(self) -> None:
-        """Regression suite covering YASAKANI Round 1 audit findings (#1346)."""
+        """Regression suite covering MongrelKV security and adapter hardening."""
         from yasakani.core.dialect import PreparedTurn
         from yasakani.core.orchestrator import TurnOrchestrator, _call_prefill_logits
         from yasakani.core.types import ChatParams, RequestError
@@ -702,6 +702,40 @@ class TestMongrelKvHttpEndpoints(unittest.TestCase):
                 mongrelkv.compute_cache_salt(["a" * 64], **bad_kwargs)
         with self.assertRaises(RequestError):
             mongrelkv.compute_cache_salt(["a\x00b"])
+
+        # [P1-3] previous_response_id + mongrel_kv rejected upfront before splicing, plus effort/max_thinking_tokens
+        st, _ = self._post(
+            "/v1/responses",
+            {
+                "model": "test-gemma4",
+                "input": "continue",
+                "previous_response_id": "resp_prior",
+                "mongrel_kv": mk_ref,
+            },
+        )
+        self.assertEqual(st, 400, "/v1/responses accepted previous_response_id with mongrel_kv")
+        from yasakani import responses as yresp
+
+        store = yresp.ResponseStore()
+        with self.assertRaises(RequestError):
+            yresp.parse_request(
+                {
+                    "input": "continue",
+                    "previous_response_id": "resp_prior",
+                    "mongrel_kv": mk_ref,
+                },
+                cfg_tb,
+                store,
+            )
+        for bad_field in (
+            {"max_thinking_tokens": 128},
+            {"effort": "high"},
+            {"effort_name": "medium"},
+            {"chat_template_kwargs": {"effort": "high"}},
+            {"chat_template_kwargs": {"max_thinking_tokens": 64}},
+        ):
+            with self.assertRaises(RequestError, msg=f"should reject {bad_field}"):
+                mongrelkv.validate_no_thinking_fields(bad_field)
 
 
 if __name__ == "__main__":

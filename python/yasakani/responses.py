@@ -662,6 +662,8 @@ def parse_request(
     previous_items: List[dict] = []
     prev_instructions: Optional[str] = None
     if previous_id is not None:
+        if body.get("mongrel_kv") is not None:
+            raise RequestError("mongrel_kv: previous_response_id cannot be combined with mongrel_kv")
         if not isinstance(previous_id, str) or not previous_id:
             raise RequestError("previous_response_id must be a non-empty string")
         prev = store.get_with_history(previous_id)
