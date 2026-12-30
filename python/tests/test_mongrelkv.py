@@ -173,6 +173,224 @@ class TestMongrelKvUnit(unittest.TestCase):
         self.assertIsNone(cc.find(q, cache_salt="standard:mongrelkv:" + "a" * 64))
         cc.close()
 
+    def test_generate_with_mongrel_kv_clamps_max_new_to_context_room_and_clears_state(self):
+        import ctypes as C
+        from yasakani.engine import CONTEXT_MARGIN, Engine, PrefillContextOverflow
+
+        eng = object.__new__(Engine)
+        eng._lock = threading.RLock()
+        eng._e = object()
+        eng.max_ctx = 100
+        eng._cancelled = False
+        eng._active_cache_salt = ""
+        eng._active_mongrel_kv = False
+        decode_calls = [0]
+
+        def fake_reset(_e):
+            return 0
+
+        def fake_clear(_e):
+            return 0
+
+        def fake_prefill(_e, _ptr, _n, first_ptr):
+            C.cast(first_ptr, C.POINTER(C.c_int32))[0] = 7
+            return 0
+
+        def fake_decode(_e, out_ptr, _n):
+            decode_calls[0] += 1
+            C.cast(out_ptr, C.POINTER(C.c_int32))[0] = 7
+            return 0
+
+        eng._f = {
+            "yskn_reset": fake_reset,
+            "yskn_clear_mongrel_kv": fake_clear,
+            "yskn_prefill": fake_prefill,
+            "yskn_decode": fake_decode,
+            "yskn_inject_mongrel_kv": lambda *a: 0,
+        }
+        eng._need_open = lambda: None
+        eng._check = lambda rc: None
+        eng._prepare_cancel = lambda cb: None
+        eng.inject_mongrel_kv = lambda plan: (int(plan.n_tokens), False)
+
+        # max_ctx=100, CONTEXT_MARGIN=64, n_tokens=20, suffix=10 -> room=6 -> max total tokens = 7.
+        plan = types.SimpleNamespace(
+            n_tokens=20, pos_offset=0, captured_token_origin=0, raw_bytes=b"x", cache_salt="mongrelkv:" + "a" * 64
+        )
+        res = eng.generate_with_mongrel_kv(plan, [1] * 10, max_new=32768, stop_ids=(99,))
+        self.assertEqual(res.finish, "length")
+        self.assertEqual(res.prompt_tokens, 10)
+        expected_room = 100 - (20 + 10) - CONTEXT_MARGIN
+        self.assertEqual(len(res.ids), expected_room + 1)
+        self.assertEqual(decode_calls[0], expected_room)
+        # finally-block cleans up active MongrelKV state on return.
+        self.assertFalse(eng._active_mongrel_kv)
+        self.assertEqual(eng._active_cache_salt, "")
+
+        # Direct clear_mongrel_kv() also resets cached salt & active flag.
+        eng._active_mongrel_kv = True
+        eng._active_cache_salt = plan.cache_salt
+        eng.clear_mongrel_kv()
+        self.assertFalse(eng._active_mongrel_kv)
+        self.assertEqual(eng._active_cache_salt, "")
+
+        # Overflow (room < 1) fails closed with PrefillContextOverflow.
+        overflow_plan = types.SimpleNamespace(
+            n_tokens=26, pos_offset=0, captured_token_origin=0, raw_bytes=b"x", cache_salt="mongrelkv:" + "b" * 64
+        )
+        with self.assertRaises(PrefillContextOverflow):
+            eng.generate_with_mongrel_kv(overflow_plan, [1] * 10, max_new=8, stop_ids=(99,))
+
+    def test_orchestrator_forwards_salt_and_mongrel_kv_in_think_free_and_accounts_prefix_budget(self):
+        from yasakani.core.adapter import BatchGenResult, EngineCaps
+        from yasakani.core.dialect import PreparedTurn
+        from yasakani.core.orchestrator import TurnOrchestrator
+
+        recorded: list[tuple[Any, str]] = []
+
+        class _FakeStream:
+            in_reasoning = True
+            think_end_at = None
+            think_start_at = None
+            reasoning_tokens = 0
+
+            def feed_token(self, tok: int):
+                return [("content", "x")]
+
+            def flush(self):
+                return []
+
+        class _FakeBatchAdapter:
+            max_ctx = 128
+            eos_ids = (2,)
+            suppressed_set = frozenset()
+            suppressed_array = None
+            caps = EngineCaps(
+                execution_mode="batch_poll",
+                supports_logits=True,
+                supports_draft=False,
+                vocab_size=16,
+                padded_vocab_size=16,
+            )
+
+            def is_cancelled(self):
+                return False
+
+            def clear_cancel(self):
+                pass
+
+            def cancel(self):
+                pass
+
+            def set_sampling(self, smp):
+                pass
+
+            def clear_mongrel_kv(self):
+                pass
+
+            def generate_batch(self, prompt_ids, max_new, *, stop_ids=None, on_tokens=None, mongrel_kv=None, cache_salt=""):
+                recorded.append((mongrel_kv, cache_salt))
+                return BatchGenResult(ids=np.asarray([5, 2], dtype=np.int32), finish="stop", passes=1)
+
+        class _FakeThinkDialect:
+            arch = "gemma4"
+            eos_ids = (2,)
+            think_end_id = 3
+            think_start_id = 4
+            bridge_strategy = "none"
+            required_tool_strategy = "none"
+
+            def prepare_turn(self, params, *, vision=None, max_ctx=128):
+                return PreparedTurn(
+                    prompt_ids=np.asarray([10, 11, 12, 13], dtype=np.int32),
+                    in_reasoning=True,
+                    g4_can_think=True,
+                )
+
+            def create_tool_filter(self, params):
+                return None
+
+            def create_output_stream(self, prep, params, *, eos_ids, force_answer_mode=False, strip_g4_header=None):
+                return _FakeStream()
+
+            def create_loop_watch(self, prep, params, *, base=0, in_reasoning=None):
+                return None
+
+            def initial_constraint(self, prep, params):
+                return None
+
+            def on_token_constraint(self, tok, prev_mode, stream, cstate):
+                return (None, None)
+
+            def stop_prefix_tokens(self, ids, in_reasoning, eos_ids, stops):
+                return len(ids)
+
+        orch = TurnOrchestrator(
+            _FakeBatchAdapter(),
+            _FakeThinkDialect(),
+            context_margin=16,
+            min_output_room=0,
+            min_tool_output_room=0,
+        )
+        # Standard thinking request with cache_salt MUST forward cache_salt in S3_THINK_FREE.
+        orch.run(
+            ChatParams(messages=[{"role": "user", "content": "hi"}], max_tokens=16, cache_salt="tenant-alpha"),
+            lambda _k, _v: None,
+        )
+        self.assertEqual(recorded[-1], (None, "tenant-alpha"))
+
+        # Thinking request with mongrel_kv MUST forward mongrel_kv + cache_salt in S3_THINK_FREE.
+        mk = types.SimpleNamespace(n_tokens=20, pos_offset=0, cache_salt="mongrelkv:" + "c" * 64)
+        orch.run(
+            ChatParams(
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=16,
+                mongrel_kv=mk,
+                cache_salt=mk.cache_salt,
+            ),
+            lambda _k, _v: None,
+        )
+        self.assertEqual(recorded[-1], (mk, mk.cache_salt))
+
+        # S6_CONSTRAINED rejects/terminates immediately when mk_n_tokens + len(prompt) leaves zero context room.
+        prefill_called = [0]
+
+        class _FakeConstrainedAdapter(_FakeBatchAdapter):
+            def prefill_logits(self, prompt_ids, *, reset=True, visual=None, mongrel_kv=None, cache_salt=""):
+                prefill_called[0] += 1
+                return np.zeros(16, dtype=np.float32)
+
+        class _FakeNoThinkDialect(_FakeThinkDialect):
+            def prepare_turn(self, params, *, vision=None, max_ctx=128):
+                return PreparedTurn(
+                    prompt_ids=np.asarray([10, 11, 12, 13], dtype=np.int32),
+                    in_reasoning=False,
+                    g4_can_think=False,
+                )
+
+        orch_c = TurnOrchestrator(
+            _FakeConstrainedAdapter(),
+            _FakeNoThinkDialect(),
+            context_margin=16,
+            min_output_room=0,
+            min_tool_output_room=0,
+        )
+        # max_ctx=128, context_margin=16 -> ctx_limit=112. mk.n_tokens=108 + prompt=4 -> rem=0 -> finish="length" without prefill!
+        mk_full = types.SimpleNamespace(n_tokens=108, pos_offset=0, cache_salt="mongrelkv:" + "d" * 64)
+        usage_c = orch_c.run(
+            ChatParams(
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=32,
+                response_format={"type": "json_object"},
+                mongrel_kv=mk_full,
+                cache_salt=mk_full.cache_salt,
+            ),
+            lambda _k, _v: None,
+            prepared=PreparedTurn(prompt_ids=np.asarray([10, 11, 12, 13], dtype=np.int32), in_reasoning=False),
+        )
+        self.assertEqual(usage_c.finish, "length")
+        self.assertEqual(prefill_called[0], 0)
+
 
 @unittest.skipUnless(
     _has_mongrelkv_pkg() and _find_conformance_dir() is not None,

@@ -1924,7 +1924,9 @@ class Qwen4Runner:
         target_eng = self.engine if eng is None else eng
         max_tok_override: Optional[int] = None
         if want_rf:
-            ctx_room = int(target_eng.max_ctx) - 1 - int(len(prompt))
+            mk = getattr(p, "mongrel_kv", None)
+            mk_n_tokens = int(getattr(mk, "n_tokens", 0)) if mk is not None else 0
+            ctx_room = int(target_eng.max_ctx) - 1 - (mk_n_tokens + int(len(prompt)))
             if ctx_room <= 0:
                 return Usage(prompt_tokens=int(len(prompt)), completion_tokens=0, finish="length")
             max_tok_override = min(max(1, int(getattr(p, "max_tokens", 32768))), ctx_room)

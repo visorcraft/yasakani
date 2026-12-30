@@ -84,6 +84,83 @@ def _normalize_tool_choice_params(params: ChatParams) -> ChatParams:
     return params
 
 
+def _call_prefill(
+    adapter: EngineAdapter,
+    prompt_ids: np.ndarray,
+    *,
+    visual: Any = None,
+    want_logits: bool = False,
+    mongrel_kv: Any = None,
+    cache_salt: str = "",
+) -> PrefillResult:
+    if mongrel_kv is not None:
+        try:
+            return adapter.prefill(  # type: ignore[call-arg]
+                prompt_ids,
+                visual=visual,
+                want_logits=want_logits,
+                mongrel_kv=mongrel_kv,
+                cache_salt=cache_salt,
+            )
+        except TypeError:
+            return adapter.prefill(  # type: ignore[call-arg]
+                prompt_ids,
+                visual=visual,
+                want_logits=want_logits,
+                mongrel_kv=mongrel_kv,
+            )
+    if cache_salt:
+        try:
+            return adapter.prefill(  # type: ignore[call-arg]
+                prompt_ids, visual=visual, want_logits=want_logits, cache_salt=cache_salt
+            )
+        except TypeError:
+            pass
+    return adapter.prefill(prompt_ids, visual=visual, want_logits=want_logits)
+
+
+def _call_generate_batch(
+    adapter: EngineAdapter,
+    prompt_ids: np.ndarray,
+    max_new: int,
+    *,
+    stop_ids: Optional[Sequence[int]] = None,
+    on_tokens: Optional[Callable[[np.ndarray], None]] = None,
+    mongrel_kv: Any = None,
+    cache_salt: str = "",
+) -> BatchGenResult:
+    if mongrel_kv is not None:
+        try:
+            return adapter.generate_batch(  # type: ignore[call-arg]
+                prompt_ids,
+                max_new,
+                stop_ids=stop_ids,
+                on_tokens=on_tokens,
+                mongrel_kv=mongrel_kv,
+                cache_salt=cache_salt,
+            )
+        except TypeError:
+            return adapter.generate_batch(  # type: ignore[call-arg]
+                prompt_ids,
+                max_new,
+                stop_ids=stop_ids,
+                on_tokens=on_tokens,
+                mongrel_kv=mongrel_kv,
+            )
+    if cache_salt:
+        try:
+            return adapter.generate_batch(  # type: ignore[call-arg]
+                prompt_ids,
+                max_new,
+                stop_ids=stop_ids,
+                on_tokens=on_tokens,
+                cache_salt=cache_salt,
+            )
+        except TypeError:
+            pass
+    return adapter.generate_batch(prompt_ids, max_new, stop_ids=stop_ids, on_tokens=on_tokens)
+
+
 def _call_prefill_logits(
     adapter: EngineAdapter,
     prompt_ids: np.ndarray,
@@ -529,6 +606,9 @@ class TurnOrchestrator:
         want_tool_req = (params.tool_choice == "required") and bool(params.tools)
         has_logits = bool(adapter.caps.supports_logits)
         is_batch = adapter.caps.execution_mode == "batch_poll"
+        mk_plan: Any = getattr(params, "mongrel_kv", None)
+        mk_salt: str = getattr(params, "cache_salt", "")
+        mk_n_tokens: int = int(getattr(mk_plan, "n_tokens", 0)) if mk_plan is not None else 0
 
         prep: Optional[PreparedTurn] = None
         prompt: np.ndarray = np.zeros(0, dtype=np.int32)
@@ -690,7 +770,9 @@ class TurnOrchestrator:
                         answer_budget = getattr(self.dialect, "answer_aware_budget", None)
                         if answer_budget is None:
                             raise RequestError("min_answer_tokens is not supported for this model")
-                        pipe_budget = answer_budget(params, adapter.max_ctx - usage.prompt_tokens, prep.in_reasoning)
+                        pipe_budget = answer_budget(
+                            params, adapter.max_ctx - (usage.prompt_tokens + mk_n_tokens), prep.in_reasoning
+                        )
                     pipeline = TokenPipeline(
                         stream=stream,
                         emit=emit,
@@ -745,18 +827,14 @@ class TurnOrchestrator:
                     init_constraint = self.dialect.initial_constraint(prep, params)
                     need_logits = bool(init_constraint is not None or sampler.temperature > 0.0)
                     t0 = self.clock()
-                    mk_plan = getattr(params, "mongrel_kv", None)
-                    mk_salt = getattr(params, "cache_salt", "")
-                    if mk_plan is not None or mk_salt:
-                        pre_res = adapter.prefill(  # type: ignore[call-arg]
-                            prompt,
-                            visual=prep.visual,
-                            want_logits=need_logits,
-                            mongrel_kv=mk_plan,
-                            cache_salt=mk_salt,
-                        )
-                    else:
-                        pre_res = adapter.prefill(prompt, visual=prep.visual, want_logits=need_logits)
+                    pre_res = _call_prefill(
+                        adapter,
+                        prompt,
+                        visual=prep.visual,
+                        want_logits=need_logits,
+                        mongrel_kv=mk_plan,
+                        cache_salt=mk_salt,
+                    )
                     pre_ms = (self.clock() - t0) * 1000.0
                     usage.prefill_ms += pre_ms
                     if usage.prompt_ms == 0.0:
@@ -869,8 +947,14 @@ class TurnOrchestrator:
                                 adapter.cancel()
 
                         n1 = min(limit, th_budget) if th_budget else limit
-                        r1 = adapter.generate_batch(
-                            constrained_prefix, n1, stop_ids=think_stops, on_tokens=on_th_tokens
+                        r1 = _call_generate_batch(
+                            adapter,
+                            constrained_prefix,
+                            n1,
+                            stop_ids=think_stops,
+                            on_tokens=on_th_tokens,
+                            mongrel_kv=mk_plan,
+                            cache_salt=mk_salt,
                         )
                         if internal_cancel[0] and not (cancel_cb is not None and cancel_cb()):
                             adapter.clear_cancel()
@@ -952,7 +1036,15 @@ class TurnOrchestrator:
                                 internal_cancel_s1[0] = True
                                 adapter.cancel()
 
-                        r1 = adapter.generate_batch(prompt, n1, stop_ids=stops_arg, on_tokens=on_tok_s1)
+                        r1 = _call_generate_batch(
+                            adapter,
+                            prompt,
+                            n1,
+                            stop_ids=stops_arg,
+                            on_tokens=on_tok_s1,
+                            mongrel_kv=mk_plan,
+                            cache_salt=mk_salt,
+                        )
                         if internal_cancel_s1[0] and not (cancel_cb is not None and cancel_cb()):
                             adapter.clear_cancel()
                         elif r1.finish == "cancelled" or self._is_cancelled(adapter, cancel_cb):
@@ -978,18 +1070,21 @@ class TurnOrchestrator:
                             and not pipeline.single_tool_stop
                             and finish == "length"
                             and int(out_ids.size) == n1
-                            and int(prompt.size) + n1 < adapter.max_ctx - self.context_margin
+                            and mk_n_tokens + int(prompt.size) + n1 < adapter.max_ctx - self.context_margin
                         ):
                             if cur_state == TurnState.S3_THINK_FREE:
                                 transition(TurnState.S5_ANSWER_FREE)
                             head = out_ids
                             seq1b = np.concatenate([prompt, head]).astype(np.int32)
                             internal_cancel_s1[0] = False
-                            r1b = adapter.generate_batch(
+                            r1b = _call_generate_batch(
+                                adapter,
                                 seq1b,
                                 max_new - n1,
                                 stop_ids=stops_arg,
                                 on_tokens=lambda ch: on_tok_s1(np.concatenate([head, np.asarray(ch, dtype=np.int32)])),
+                                mongrel_kv=mk_plan,
+                                cache_salt=mk_salt,
                             )
                             if internal_cancel_s1[0] and not (cancel_cb is not None and cancel_cb()):
                                 adapter.clear_cancel()
@@ -1093,7 +1188,15 @@ class TurnOrchestrator:
                                 internal_cancel_s2[0] = True
                                 adapter.cancel()
 
-                        r2 = adapter.generate_batch(stage2_seq, stage2_max, stop_ids=stops_arg, on_tokens=on_tok_s2)
+                        r2 = _call_generate_batch(
+                            adapter,
+                            stage2_seq,
+                            stage2_max,
+                            stop_ids=stops_arg,
+                            on_tokens=on_tok_s2,
+                            mongrel_kv=mk_plan,
+                            cache_salt=mk_salt,
+                        )
                         if internal_cancel_s2[0] and not (cancel_cb is not None and cancel_cb()):
                             adapter.clear_cancel()
                         elif r2.finish == "cancelled" or self._is_cancelled(adapter, cancel_cb):
@@ -1159,19 +1262,15 @@ class TurnOrchestrator:
                             internal_cancel_ans[0] = True
                             adapter.cancel()
 
-                    mk_plan = getattr(params, "mongrel_kv", None)
-                    mk_salt = getattr(params, "cache_salt", "")
-                    if mk_plan is not None or mk_salt:
-                        r1 = adapter.generate_batch(  # type: ignore[call-arg]
-                            prompt,
-                            max_new,
-                            stop_ids=stops_arg,
-                            on_tokens=on_tok_ans,
-                            mongrel_kv=mk_plan,
-                            cache_salt=mk_salt,
-                        )
-                    else:
-                        r1 = adapter.generate_batch(prompt, max_new, stop_ids=stops_arg, on_tokens=on_tok_ans)
+                    r1 = _call_generate_batch(
+                        adapter,
+                        prompt,
+                        max_new,
+                        stop_ids=stops_arg,
+                        on_tokens=on_tok_ans,
+                        mongrel_kv=mk_plan,
+                        cache_salt=mk_salt,
+                    )
                     if internal_cancel_ans[0] and not (cancel_cb is not None and cancel_cb()):
                         adapter.clear_cancel()
                     elif r1.finish == "cancelled" or self._is_cancelled(adapter, cancel_cb):
@@ -1457,7 +1556,7 @@ class TurnOrchestrator:
                         seq = np.concatenate([prompt, out_ids, bridge_ids]).astype(np.int32)
                         n2 = min(
                             max_new - 1 - int(out_ids.size) - int(bridge_ids.size),
-                            adapter.max_ctx - int(seq.size) - self.context_margin,
+                            adapter.max_ctx - (mk_n_tokens + int(seq.size)) - self.context_margin,
                         )
                         if n2 < 16:
                             if loop_info is not None:
@@ -1486,7 +1585,7 @@ class TurnOrchestrator:
                         out_ids = pipeline.generated_ids.copy()
                         if (
                             int(out_ids.size) + len(close_ids) > max_new
-                            or int(prompt.size) + int(out_ids.size) + len(close_ids) > adapter.max_ctx - 1
+                            or mk_n_tokens + int(prompt.size) + int(out_ids.size) + len(close_ids) > adapter.max_ctx - 1
                         ):
                             prior_gen_tokens = int(out_ids.size)
                             usage.reasoning_tokens += _stream_reasoning_tokens(stream, int(out_ids.size))
@@ -1502,7 +1601,7 @@ class TurnOrchestrator:
                         continue
 
                     if not close_ids or pipeline.gen_len >= max_new or (
-                        int(prompt.size) + pipeline.gen_len >= adapter.max_ctx - ctx_reserve
+                        mk_n_tokens + int(prompt.size) + pipeline.gen_len >= adapter.max_ctx - ctx_reserve
                     ):
                         finish = "length"
                         transition(TurnState.S10_FLUSH)
@@ -1515,7 +1614,7 @@ class TurnOrchestrator:
                     pipeline.loop_hit = None
                     pipeline.budget_closed = True
 
-                    if not needs_reprefill and adapter.fed_len == int(prompt.size) + pipeline.gen_len - 1:
+                    if not needs_reprefill and adapter.fed_len == mk_n_tokens + int(prompt.size) + pipeline.gen_len - 1:
                         # Live KV state is intact: feed cur_tok and inject close_ids inline!
                         assert cur_tok is not None
                         adapter.step_token(cur_tok, want_logits=False)
@@ -1543,7 +1642,14 @@ class TurnOrchestrator:
                         transition(TurnState.S10_FLUSH)
                         continue
                     bridge_prefix = np.concatenate([prompt, pipeline.generated_ids]).astype(np.int32)
-                    pre_b = adapter.prefill(bridge_prefix, visual=prep.visual, want_logits=False)
+                    pre_b = _call_prefill(
+                        adapter,
+                        bridge_prefix,
+                        visual=prep.visual,
+                        want_logits=False,
+                        mongrel_kv=mk_plan,
+                        cache_salt=mk_salt,
+                    )
                     if pre_b.first_token is not None:
                         cur_tok = sampler.pick_from_greedy_or_logits(
                             int(pre_b.first_token),
@@ -1568,7 +1674,7 @@ class TurnOrchestrator:
                     assert prep is not None and rf is not None
                     constrained_mode_ran = True
                     ctx_limit = adapter.max_ctx - (self.context_margin if is_batch else 1)
-                    rem = min(max_new - prior_gen_tokens, ctx_limit - int(constrained_prefix.size))
+                    rem = min(max_new - prior_gen_tokens, ctx_limit - (mk_n_tokens + int(constrained_prefix.size)))
                     if rem <= 0:
                         finish = "length"
                         transition(TurnState.S10_FLUSH)
@@ -1802,7 +1908,7 @@ class TurnOrchestrator:
                     assert prep is not None and pipeline is not None and fb_prefix is not None
                     assert params.tools is not None
                     ctx_limit = adapter.max_ctx - (self.context_margin if is_batch else 1)
-                    rem = min(max_new - fb_prior_gen, ctx_limit - int(fb_prefix.size))
+                    rem = min(max_new - fb_prior_gen, ctx_limit - (mk_n_tokens + int(fb_prefix.size)))
                     if rem < 2:
                         pipeline.flush_buffered_answer()
                         transition(TurnState.S11_FINALIZE)
@@ -1985,7 +2091,7 @@ class TurnOrchestrator:
                                         )
                                     )
                                     c_gen = c_gen[:n_c_keep]
-                                    target_c_pos = int(constrained_prefix.size) + n_c_keep
+                                    target_c_pos = mk_n_tokens + int(constrained_prefix.size) + n_c_keep
                                     if adapter.fed_len > target_c_pos:
                                         adapter.truncate(target_c_pos)
                             committed_gen_ids = np.concatenate(
@@ -2025,7 +2131,7 @@ class TurnOrchestrator:
                                             out_ids, prep.in_reasoning, eos_ids, params.stop
                                         )
                                     )
-                                target_pos = int(prompt.size) + n_committed
+                                target_pos = mk_n_tokens + int(prompt.size) + n_committed
                                 if adapter.fed_len > target_pos:
                                     adapter.truncate(target_pos)
                             committed_gen_ids = out_ids[:n_committed]
@@ -2058,7 +2164,10 @@ class TurnOrchestrator:
                             # A reasoning guard hit normally bridges into the answer;
                             # it is not the terminal cause if generation continues.
                             guard_where = (usage.loop_guard or {}).get("where")
-                            at_ctx_limit = usage.prompt_tokens + usage.completion_tokens >= adapter.max_ctx - ctx_reserve
+                            at_ctx_limit = (
+                                mk_n_tokens + usage.prompt_tokens + usage.completion_tokens
+                                >= adapter.max_ctx - ctx_reserve
+                            )
                             if fallback_limit:
                                 cause = fallback_limit
                             elif guard_where == "answer":

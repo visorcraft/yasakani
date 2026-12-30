@@ -1009,6 +1009,8 @@ class Engine:
             if "yskn_clear_mongrel_kv" in self._f:
                 self._check(self._f["yskn_clear_mongrel_kv"](self._e))
             self._check(self._f["yskn_reset"](self._e))
+            self._active_cache_salt = ""
+            self._active_mongrel_kv = False
 
     def inject_mongrel_kv(self, plan: Any) -> Tuple[int, bool]:
         """Inject a validated MongrelKV MKKV plan at ``plan.pos_offset`` -> ``(n_tokens, swa_sparse)``."""
@@ -1049,7 +1051,8 @@ class Engine:
         pos0 = int(plan.pos_offset)
         if pos0 > int(a.size) - 1:
             raise YasakaniError("mongrelkv: pos_offset exceeds prompt length (at least 1 continuation token required)")
-        if int(plan.n_tokens) + int(a.size) + CONTEXT_MARGIN > self.max_ctx:
+        room = self.max_ctx - (int(plan.n_tokens) + int(a.size)) - CONTEXT_MARGIN
+        if room < 1:
             raise PrefillContextOverflow("mongrelkv: injected page + prompt exceeds max_ctx")
         stop_set = set(int(x) for x in stop_ids) if stop_ids is not None else set()
         t0 = time.perf_counter()
@@ -1071,7 +1074,7 @@ class Engine:
                 self._check(self._f["yskn_prefill"](self._e, suffix.ctypes.data, int(suffix.size), C.byref(first)))
                 t_pre = time.perf_counter()
                 tok = int(first.value)
-                limit = max(1, int(max_new))
+                limit = min(max(1, int(max_new)), room + 1)
                 out_ids.append(tok)
                 if on_tokens is not None:
                     on_tokens(np.asarray(out_ids, dtype=np.int32))
@@ -1093,8 +1096,9 @@ class Engine:
                             break
                 t_end = time.perf_counter()
                 return GenResult(
-                    ids=np.asarray(out_ids, dtype=np.int32),
+                    ids=out_ids,
                     finish=finish,
+                    prompt_tokens=int(a.size),
                     cached_tokens=n_inj,
                     snap_mode=0,
                     passes=len(out_ids),
