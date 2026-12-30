@@ -76,8 +76,17 @@ struct StagedMkkvLayer {
   uint16_t head_dim = 0;
   bool is_global = false;
   mk_mkkv_quant_t quant = MK_MKKV_QUANT_BF16;
-  std::vector<float> k_f32;  // [n_tokens, n_kv_heads, head_dim]
-  std::vector<float> v_f32;  // [n_tokens, n_kv_heads, head_dim]
+  std::vector<float> k_f32;  // [n_tokens, n_kv_heads, head_dim] (populated when expanded)
+  std::vector<float> v_f32;  // [n_tokens, n_kv_heads, head_dim] (populated when expanded)
+  // Optional compact raw-wire byte offsets into StagedMkkvPage::raw_wire_base() (copy/move-safe).
+  size_t k_raw_off = 0;
+  size_t k_raw_len = 0;
+  size_t v_raw_off = 0;
+  size_t v_raw_len = 0;
+  size_t k_scales_off = 0;
+  size_t k_scales_len = 0;
+  size_t v_scales_off = 0;
+  size_t v_scales_len = 0;
 };
 
 struct StagedMkkvPage {
@@ -88,7 +97,17 @@ struct StagedMkkvPage {
   int64_t captured_token_origin = 0;
   bool has_local_swa_layers = false;
   bool is_sparse_global_only = false;
+  bool has_raw_wire = false;
+  bool wire_validated_finite = false;
+  bool f32_validated_finite = false;
+  const uint8_t* borrowed_wire_ptr = nullptr;
+  size_t borrowed_wire_len = 0;
+  std::vector<uint8_t> wire_owner;
   std::vector<StagedMkkvLayer> layers;
+
+  const uint8_t* raw_wire_base() const noexcept {
+    return borrowed_wire_ptr ? borrowed_wire_ptr : (wire_owner.empty() ? nullptr : wire_owner.data());
+  }
 };
 
 struct StagedMhspLayer {
@@ -121,6 +140,25 @@ struct StagedMongrelKv {
   StagedMhspPage mhsp;
 };
 
+// Hardware-accelerated IEEE 802.3 CRC32 (0xEDB88320, PCLMULQDQ / ARM64 CRC / slicing-by-8)
+// and FIPS 180-4 SHA-256 (x86_64 SHA-NI / ARM64 SHA2 / scalar), bit-exact with <mongrelkv.h>.
+struct MongrelKvSha256Ctx {
+  uint32_t state[8] = {};
+  uint64_t total_bits = 0;
+  uint8_t buf[64] = {};
+  size_t buf_len = 0;
+};
+
+uint32_t mongrelkv_crc32_update(uint32_t crc, const uint8_t* data, size_t len) noexcept;
+uint32_t mongrelkv_crc32(const uint8_t* data, size_t len) noexcept;
+const char* mongrelkv_crc32_backend_name() noexcept;
+
+void mongrelkv_sha256_init(MongrelKvSha256Ctx& ctx) noexcept;
+void mongrelkv_sha256_update(MongrelKvSha256Ctx& ctx, const uint8_t* data, size_t len) noexcept;
+void mongrelkv_sha256_final(MongrelKvSha256Ctx& ctx, uint8_t out_digest[MK_SHA256_BYTES]) noexcept;
+void mongrelkv_sha256(const uint8_t* data, size_t len, uint8_t out_digest[MK_SHA256_BYTES]) noexcept;
+const char* mongrelkv_sha256_backend_name() noexcept;
+
 // Normative spec/SECURITY.md §5 cache salt & caller-salt escaping.
 std::string mongrelkv_compute_cache_salt(const std::string& tenant_id,
                                          uint32_t pos_offset,
@@ -150,12 +188,23 @@ bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg,
                               std::string& err);
 
 // Direct staging from verified raw wire bytes (used by C ABI after Python/host security checks or inline decode).
+// Set compute_digests=true only if the caller inspects out.crc32 / out.page_sha256_hex / out.cache_salt.
 bool mongrelkv_stage_wire_bytes(const uint8_t* raw,
                                 size_t raw_len,
                                 int64_t pos_offset,
                                 int64_t captured_token_origin,
                                 StagedMongrelKv& out,
-                                std::string& err);
+                                std::string& err,
+                                bool compute_digests = false);
+
+// Zero-copy wire staging for scoped C ABI injection (caller must keep `raw` alive through inject_mongrel_kv).
+// Avoids redundant digest recomputation, wire copies, and eager 256 MiB FP32 expansion on MKKV pages.
+bool mongrelkv_stage_wire_for_inject(const uint8_t* raw,
+                                     size_t raw_len,
+                                     int64_t pos_offset,
+                                     int64_t captured_token_origin,
+                                     StagedMongrelKv& out,
+                                     std::string& err);
 
 // FP64 RoPE rebasing wrapper over canonical mk_rope_rebase_keys_f32 with spec/MKKV-v2.md §6 fail-closed guards.
 bool mongrelkv_rebase_mkkv_rope(StagedMkkvPage& page,
@@ -168,23 +217,79 @@ bool mongrelkv_rebase_mkkv_rope(StagedMkkvPage& page,
                                 double yarn_ext_factor,
                                 std::string& err);
 
+// Precompute Gemma 4 proportional FP64 RoPE cos/sin table (head_dim=512, rope_dim=128) and apply in-place to 1 K head.
+bool mongrelkv_build_gemma4_rope_table(int64_t delta_pos,
+                                       double rope_base,
+                                       double cos_tbl[64],
+                                       double sin_tbl[64],
+                                       std::string& err);
+bool mongrelkv_apply_gemma4_rope_512(float k512[512],
+                                     const double cos_tbl[64],
+                                     const double sin_tbl[64],
+                                     std::string& err);
+
+// Direct single-head MKKV / MHSP row decoders (avoids full-layer FP32 expansion while keeping exact finiteness checks).
+bool mongrelkv_dequant_mkkv_row_f32(const uint8_t* wire_base,
+                                    const StagedMkkvLayer& lv,
+                                    bool is_v,
+                                    size_t row_idx,
+                                    float* out_f32,
+                                    std::string& err);
+bool mongrelkv_copy_mkkv_bf16_row(const uint8_t* wire_base,
+                                  const StagedMkkvLayer& lv,
+                                  bool is_v,
+                                  size_t row_idx,
+                                  uint16_t* out_bf16,
+                                  std::string& err);
+bool mongrelkv_validate_mkkv_row_wire(const uint8_t* wire_base,
+                                      const StagedMkkvLayer& lv,
+                                      bool is_v,
+                                      size_t row_idx,
+                                      std::string& err);
+bool mongrelkv_dequant_hybrid_kv_row_f32(const uint8_t* raw,
+                                         uint8_t kv_type,
+                                         size_t row_idx,
+                                         size_t head_dim,
+                                         float* out_f32,
+                                         std::string& err);
+bool mongrelkv_hybrid_kv_row_to_bf16(const uint8_t* raw,
+                                     uint8_t kv_type,
+                                     size_t row_idx,
+                                     size_t head_dim,
+                                     uint16_t* out_bf16,
+                                     std::string& err);
+
 // ---- Pure-Host Native YASAKANI Layout & 4-bit RotG4 Packers (0-ULP parity with GPU kernels) ----
 
 // Gemma 4 global layer (head_dim = 512): packs one FP32 head into two 256-dim RotG4 blocks (256B payload, 8 uint16 scales)
-// AND exact un-rotated BF16 (512 uint16) for sink/ring sidecars.
+// AND optionally exact un-rotated BF16 (512 uint16, pass nullptr when outside sink/ring).
 bool mongrelkv_pack_gemma4_rotg4_512(const float* src512,
                                      uint8_t out_pay256[256],
                                      uint16_t out_scl8[8],
-                                     uint16_t out_bf16_512[512],
+                                     uint16_t* out_bf16_512,
                                      std::string& err);
+// In-place variant mutating a pre-validated finite stack buffer `x512[512]` (zero extra copy / finiteness rescan).
+bool mongrelkv_pack_gemma4_rotg4_512_inplace(float x512[512],
+                                             uint8_t out_pay256[256],
+                                             uint16_t out_scl8[8],
+                                             uint16_t* out_bf16_512,
+                                             bool already_finite,
+                                             std::string& err);
 
 // Qwen4 QSA layer (head_dim = 256): packs one FP32 head into Qwen4 RotG4-256 (128B payload, uint64 scale)
-// AND exact FWHT-rotated BF16 (256 uint16) for ksink/vsink/kring/vring sidecars (matches q4_qsa_rotg4.cu:368-406).
+// AND optionally exact FWHT-rotated BF16 (256 uint16, pass nullptr when outside sink/ring; matches q4_qsa_rotg4.cu:368-406).
 bool mongrelkv_pack_qwen4_rotg4_256(const float* src256,
                                     uint8_t out_pay128[128],
                                     uint64_t& out_scl,
-                                    uint16_t out_rot_bf16_256[256],
+                                    uint16_t* out_rot_bf16_256,
                                     std::string& err);
+// In-place variant mutating a pre-validated finite stack buffer `x256[256]` (zero extra copy / finiteness rescan).
+bool mongrelkv_pack_qwen4_rotg4_256_inplace(float x256[256],
+                                            uint8_t out_pay128[128],
+                                            uint64_t& out_scl,
+                                            uint16_t* out_rot_bf16_256,
+                                            bool already_finite,
+                                            std::string& err);
 
 // Qwen4 QSA layer (head_dim = 256, BF16 mode): strict finite FP32 -> BF16 conversion.
 bool mongrelkv_pack_qwen4_bf16_256(const float* src256, uint16_t out_bf16_256[256], std::string& err);

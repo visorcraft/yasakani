@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -749,9 +750,442 @@ void test_gemma4_coverage_and_qwen4_slot_indexing() {
   }
 }
 
+void test_fast_crc32_and_sha256_parity() {
+  // Verify backend names are reported cleanly
+  CHECK(mongrelkv_crc32_backend_name() != nullptr && mongrelkv_crc32_backend_name()[0] != '\0',
+        "crc32 backend name must be non-empty");
+  CHECK(mongrelkv_sha256_backend_name() != nullptr && mongrelkv_sha256_backend_name()[0] != '\0',
+        "sha256 backend name must be non-empty");
+
+  // Deterministic pseudo-random test buffer (1 MiB + 32 bytes for unaligned slices)
+  const size_t kMaxLen = 1024u * 1024u;
+  std::vector<uint8_t> buf(kMaxLen + 32u);
+  uint32_t rng = 0x12345678u;
+  for (size_t i = 0; i < buf.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    buf[i] = static_cast<uint8_t>(rng >> 24u);
+  }
+
+  // 1. CRC32 IEEE 802.3 exhaustive lengths 0..512 + boundary/large sizes + unaligned offsets 0..15
+  CHECK(mongrelkv_crc32(nullptr, 0u) == mk_crc32(nullptr, 0u), "crc32(null, 0) parity");
+  for (size_t len = 0u; len <= 512u; ++len) {
+    const size_t off = len & 15u;
+    const uint32_t ref = mk_crc32(buf.data() + off, len);
+    const uint32_t got = mongrelkv_crc32(buf.data() + off, len);
+    if (got != ref) {
+      CHECK(false, "crc32 mismatch at len=" + std::to_string(len) + " off=" + std::to_string(off));
+      break;
+    }
+  }
+  for (size_t len : {size_t(513), size_t(575), size_t(576), size_t(1023), size_t(1024), size_t(1025),
+                     size_t(4096), size_t(65536), kMaxLen}) {
+    for (size_t off : {size_t(0), size_t(1), size_t(3), size_t(7), size_t(15)}) {
+      const uint32_t ref = mk_crc32(buf.data() + off, len);
+      const uint32_t got = mongrelkv_crc32(buf.data() + off, len);
+      CHECK(got == ref, "crc32 large/unaligned mismatch len=" + std::to_string(len) + " off=" + std::to_string(off));
+    }
+  }
+  // Multi-chunk streaming CRC32 update parity
+  {
+    const size_t total = 8197u;
+    const uint32_t ref = mk_crc32(buf.data() + 3u, total);
+    uint32_t cur = 0u;
+    const size_t chunks[] = {0u, 1u, 7u, 63u, 64u, 65u, 128u, 511u, 1024u, 2048u, 4286u};
+    size_t pos = 0u;
+    for (size_t c : chunks) {
+      cur = mongrelkv_crc32_update(cur, buf.data() + 3u + pos, c);
+      pos += c;
+    }
+    CHECK(pos == total && cur == ref, "streaming mongrelkv_crc32_update mismatch");
+  }
+
+  // 2. SHA-256 NIST vectors + boundary lengths + unaligned offsets + incremental streaming
+  struct NistVec {
+    const char* msg;
+    const char* hex;
+  };
+  const NistVec nist_vecs[] = {
+      {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+      {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+      {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+       "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+  };
+  for (const NistVec& v : nist_vecs) {
+    uint8_t dig[32] = {};
+    mongrelkv_sha256(reinterpret_cast<const uint8_t*>(v.msg), std::strlen(v.msg), dig);
+    CHECK(to_hex_lower(dig, 32u) == v.hex, std::string("SHA-256 NIST mismatch for: ") + v.msg);
+  }
+  for (size_t len : {size_t(0), size_t(1), size_t(3), size_t(55), size_t(56), size_t(57), size_t(63), size_t(64),
+                     size_t(65), size_t(119), size_t(120), size_t(127), size_t(128), size_t(129), size_t(1000),
+                     size_t(65536), kMaxLen}) {
+    for (size_t off : {size_t(0), size_t(1), size_t(5), size_t(15)}) {
+      uint8_t ref[32] = {}, got[32] = {};
+      mk_sha256(buf.data() + off, len, ref);
+      mongrelkv_sha256(buf.data() + off, len, got);
+      CHECK(std::memcmp(ref, got, 32u) == 0,
+            "SHA-256 mismatch at len=" + std::to_string(len) + " off=" + std::to_string(off));
+    }
+  }
+  // Incremental multi-chunk SHA-256 parity (including 1-byte and cross-block boundaries)
+  {
+    const size_t total = 10007u;
+    uint8_t ref[32] = {}, got[32] = {};
+    mk_sha256(buf.data() + 7u, total, ref);
+    MongrelKvSha256Ctx ctx;
+    mongrelkv_sha256_init(ctx);
+    size_t pos = 0u;
+    const size_t steps[] = {1u, 2u, 3u, 17u, 41u, 63u, 64u, 65u, 127u, 256u, 513u, 1024u};
+    size_t si = 0u;
+    while (pos < total) {
+      const size_t take = std::min(steps[si % (sizeof(steps) / sizeof(steps[0]))], total - pos);
+      mongrelkv_sha256_update(ctx, buf.data() + 7u + pos, take);
+      pos += take;
+      ++si;
+    }
+    mongrelkv_sha256_final(ctx, got);
+    CHECK(std::memcmp(ref, got, 32u) == 0, "streaming mongrelkv_sha256_update mismatch");
+  }
+}
+
+void test_raw_wire_staging_and_fast_packers_parity() {
+  std::string err;
+
+  // 1. Exhaustive 65,536/65,536 binary16 parity for mongrelkv_dequant_hybrid_kv_row_f32 vs mk_hybrid_kv_dequantize
+  {
+    std::vector<uint8_t> finite_bytes;
+    std::vector<uint16_t> finite_bits;
+    finite_bytes.reserve(65536u * 2u);
+    finite_bits.reserve(65536u);
+    for (uint32_t b = 0u; b <= 0xFFFFu; ++b) {
+      const uint16_t u16 = static_cast<uint16_t>(b);
+      uint8_t le[2] = {static_cast<uint8_t>(u16 & 0xFFu), static_cast<uint8_t>(u16 >> 8u)};
+      if ((u16 & 0x7C00u) == 0x7C00u) {
+        float out_bad = 0.0f;
+        CHECK(!mongrelkv_dequant_hybrid_kv_row_f32(le, MK_HYBRID_KV_F16, 0u, 1u, &out_bad, err),
+              "F16 NaN/Inf bit pattern must fail closed: " + std::to_string(b));
+      } else {
+        finite_bits.push_back(u16);
+        finite_bytes.push_back(le[0]);
+        finite_bytes.push_back(le[1]);
+      }
+    }
+    const size_t n_fin = finite_bits.size();
+    CHECK(n_fin == 63488u, "expected 63488 finite binary16 bit patterns");
+    std::vector<float> ref_f32(n_fin), got_f32(n_fin);
+    CHECK(mk_hybrid_kv_dequantize(finite_bytes.data(), finite_bytes.size(), MK_HYBRID_KV_F16, 1u, 1u,
+                                  static_cast<uint32_t>(n_fin), ref_f32.data(), n_fin) == MK_OK,
+          "mk_hybrid_kv_dequantize finite sweep");
+    CHECK(mongrelkv_dequant_hybrid_kv_row_f32(finite_bytes.data(), MK_HYBRID_KV_F16, 0u, n_fin, got_f32.data(), err),
+          "mongrelkv_dequant_hybrid_kv_row_f32 finite sweep: " + err);
+    for (size_t i = 0u; i < n_fin; ++i) {
+      uint32_t rb = 0u, gb = 0u;
+      std::memcpy(&rb, &ref_f32[i], 4u);
+      std::memcpy(&gb, &got_f32[i], 4u);
+      if (rb != gb) {
+        CHECK(false, "F16->F32 bit mismatch at pattern " + std::to_string(finite_bits[i]));
+        break;
+      }
+    }
+  }
+
+  // 2. Per-head Gemma4 FP64 RoPE table 0-ULP bit-exact parity vs mk_rope_rebase_keys_f32_checked
+  {
+    constexpr size_t n_tok = 5u, n_h = 4u, hd = 512u;
+    std::vector<float> src(n_tok * n_h * hd);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = std::sin(0.031f * static_cast<float>(i)) * 1.25f;
+    for (int64_t delta : {int64_t(17), int64_t(-32), int64_t(1024)}) {
+      std::vector<float> ref = src;
+      mk_rope_params_t params{};
+      params.style = MK_ROPE_PROPORTIONAL;
+      params.head_dim = hd;
+      params.rope_dim = 128u;
+      params.rope_base = 1000000.0;
+      params.freq_scale = 1.0;
+      params.has_k_norm_after_rope = 0;
+      CHECK(mk_rope_rebase_keys_f32_checked(ref.data(), ref.size(), n_tok * n_h, delta, &params) == MK_OK,
+            "mk_rope_rebase_keys_f32_checked");
+      double ctbl[64], stbl[64];
+      CHECK(mongrelkv_build_gemma4_rope_table(delta, 1000000.0, ctbl, stbl, err), "build rope table: " + err);
+      std::vector<float> got = src;
+      for (size_t v = 0; v < n_tok * n_h; ++v) {
+        CHECK(mongrelkv_apply_gemma4_rope_512(got.data() + v * hd, ctbl, stbl, err), "apply rope: " + err);
+      }
+      CHECK(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0,
+            "per-head Gemma4 RoPE table must be 0-ULP bit-exact vs mk_rope_rebase_keys_f32_checked");
+    }
+  }
+
+  // 3. Optional-BF16 & in-place RotG4 packers parity (Gemma4-512 & Qwen4-256) + NaN/Inf fail-closed
+  {
+    float k512[512];
+    for (int d = 0; d < 512; ++d) k512[d] = std::sin(0.05f * static_cast<float>(d)) * 0.7f;
+    uint8_t p_ref[256], p_null[256], p_inp[256];
+    uint16_t s_ref[8], s_null[8], s_inp[8], bf_ref[512], bf_inp[512];
+    CHECK(mongrelkv_pack_gemma4_rotg4_512(k512, p_ref, s_ref, bf_ref, err), "pack_g4 ref: " + err);
+    CHECK(mongrelkv_pack_gemma4_rotg4_512(k512, p_null, s_null, nullptr, err), "pack_g4 null bf16: " + err);
+    float k512_copy[512];
+    std::memcpy(k512_copy, k512, sizeof(k512));
+    CHECK(mongrelkv_pack_gemma4_rotg4_512_inplace(k512_copy, p_inp, s_inp, bf_inp, false, err), "pack_g4 inp: " + err);
+    CHECK(std::memcmp(p_ref, p_null, 256) == 0 && std::memcmp(s_ref, s_null, 16) == 0, "pack_g4 null-bf16 parity");
+    CHECK(std::memcmp(p_ref, p_inp, 256) == 0 && std::memcmp(s_ref, s_inp, 16) == 0 &&
+              std::memcmp(bf_ref, bf_inp, 512 * 2) == 0,
+          "pack_g4 inplace parity");
+    k512_copy[17] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!mongrelkv_pack_gemma4_rotg4_512_inplace(k512_copy, p_inp, s_inp, nullptr, false, err),
+          "pack_g4 inplace NaN must fail closed");
+    k512_copy[17] = std::numeric_limits<float>::infinity();
+    CHECK(!mongrelkv_pack_gemma4_rotg4_512(k512_copy, p_null, s_null, nullptr, err),
+          "pack_g4 Inf must fail closed");
+
+    float q256[256];
+    for (int d = 0; d < 256; ++d) q256[d] = std::cos(0.07f * static_cast<float>(d)) * 0.6f;
+    uint8_t qp_ref[128], qp_null[128], qp_inp[128];
+    uint64_t qs_ref = 0, qs_null = 0, qs_inp = 0;
+    uint16_t qbf_ref[256], qbf_inp[256];
+    CHECK(mongrelkv_pack_qwen4_rotg4_256(q256, qp_ref, qs_ref, qbf_ref, err), "pack_q4 ref: " + err);
+    CHECK(mongrelkv_pack_qwen4_rotg4_256(q256, qp_null, qs_null, nullptr, err), "pack_q4 null bf16: " + err);
+    float q256_copy[256];
+    std::memcpy(q256_copy, q256, sizeof(q256));
+    CHECK(mongrelkv_pack_qwen4_rotg4_256_inplace(q256_copy, qp_inp, qs_inp, qbf_inp, false, err), "pack_q4 inp: " + err);
+    CHECK(std::memcmp(qp_ref, qp_null, 128) == 0 && qs_ref == qs_null, "pack_q4 null-bf16 parity");
+    CHECK(std::memcmp(qp_ref, qp_inp, 128) == 0 && qs_ref == qs_inp && std::memcmp(qbf_ref, qbf_inp, 256 * 2) == 0,
+          "pack_q4 inplace parity");
+    q256_copy[9] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!mongrelkv_pack_qwen4_rotg4_256_inplace(q256_copy, qp_inp, qs_inp, nullptr, false, err),
+          "pack_q4 inplace NaN must fail closed");
+
+    // Direct hybrid KV (F16 + Q8_0) -> BF16 parity against FP32 dequant + pack_qwen4_bf16_256
+    for (uint8_t kvt : {static_cast<uint8_t>(MK_HYBRID_KV_F16), static_cast<uint8_t>(MK_HYBRID_KV_Q8_0)}) {
+      uint8_t* raw_ptr = nullptr;
+      size_t raw_len = 0;
+      if (kvt == MK_HYBRID_KV_F16) {
+        raw_len = 256u * 2u;
+        raw_ptr = static_cast<uint8_t*>(std::malloc(raw_len));
+        for (size_t d = 0; d < 256u; ++d) {
+          uint16_t h16 = 0;
+          CHECK(mk_f32_to_f16_finite(q256[d], &h16) == MK_OK, "f32->f16");
+          raw_ptr[d * 2u] = static_cast<uint8_t>(h16 & 0xFFu);
+          raw_ptr[d * 2u + 1u] = static_cast<uint8_t>(h16 >> 8u);
+        }
+      } else {
+        CHECK(mk_hybrid_kv_quantize_q8_0(q256, 256u, &raw_ptr, &raw_len) == MK_OK, "quantize q8_0");
+      }
+      float dec_f32[256];
+      uint16_t bf_via_f32[256], bf_direct[256];
+      CHECK(mongrelkv_dequant_hybrid_kv_row_f32(raw_ptr, kvt, 0u, 256u, dec_f32, err), "row f32: " + err);
+      CHECK(mongrelkv_pack_qwen4_bf16_256(dec_f32, bf_via_f32, err), "bf16 via f32: " + err);
+      CHECK(mongrelkv_hybrid_kv_row_to_bf16(raw_ptr, kvt, 0u, 256u, bf_direct, err), "row to bf16: " + err);
+      CHECK(std::memcmp(bf_via_f32, bf_direct, sizeof(bf_direct)) == 0, "hybrid kv direct->bf16 bit parity");
+      // Inject NaN into element 0 / scale 0 and verify fail-closed
+      raw_ptr[0] = 0x00u;
+      raw_ptr[1] = 0x7Eu;
+      CHECK(!mongrelkv_hybrid_kv_row_to_bf16(raw_ptr, kvt, 0u, 256u, bf_direct, err),
+            "hybrid kv direct->bf16 NaN must fail closed");
+      if (kvt == MK_HYBRID_KV_F16) std::free(raw_ptr);
+      else mk_free(raw_ptr);
+    }
+  }
+
+  // 4. Raw-wire MKKV v1 (BF16, INT8_G32, INT4_G32) & v2 mixed staging + row decode parity + negative corruption
+  {
+    const uint16_t lids[4] = {5u, 11u, 17u, 23u};
+    const uint32_t n_tok = 4u, n_kvh = 4u, hd = 512u;
+    const size_t n_el = static_cast<size_t>(n_tok) * n_kvh * hd;
+    std::vector<std::vector<float>> ks(4), vs(4);
+    std::vector<mk_mkkv_layer_input_t> in_layers(4);
+    for (int i = 0; i < 4; ++i) {
+      ks[i].resize(n_el);
+      vs[i].resize(n_el);
+      for (size_t j = 0; j < n_el; ++j) {
+        ks[i][j] = std::sin(0.019f * static_cast<float>(j + i * 97u)) * 0.4f;
+        vs[i][j] = std::cos(0.029f * static_cast<float>(j + i * 53u)) * 0.4f;
+      }
+      in_layers[i].layer_id = lids[i];
+      in_layers[i].head_dim = hd;
+      in_layers[i].is_global = 1u;
+      in_layers[i].quant = (i == 3) ? MK_MKKV_QUANT_INT8_G32
+                                    : (i == 0 ? MK_MKKV_QUANT_BF16 : MK_MKKV_QUANT_INT4_G32);
+      in_layers[i].k_f32 = ks[i].data();
+      in_layers[i].v_f32 = vs[i].data();
+    }
+    uint8_t* blob = nullptr;
+    size_t blob_len = 0;
+    const mk_status_t enc_st =
+        mk_mkkv_encode_v2(MK_SCOPE_FA_5_11_17_23, n_tok, n_kvh, in_layers.data(), 4u, 0, &blob, &blob_len);
+    CHECK(enc_st == MK_OK && blob != nullptr, std::string("encode mixed v2 test blob: ") + mk_status_str(enc_st));
+    if (enc_st != MK_OK || !blob) return;
+
+    // Stage with default compute_digests=false, compute_digests=true, and zero-copy for_inject
+    StagedMongrelKv st_fast, st_dig, st_borrow;
+    CHECK(mongrelkv_stage_wire_bytes(blob, blob_len, 0, 0, st_fast, err), "stage_wire_bytes default: " + err);
+    CHECK(st_fast.crc32 == 0u && st_fast.page_sha256_hex.empty() && st_fast.mkkv.has_raw_wire &&
+              st_fast.mkkv.wire_validated_finite && st_fast.mkkv.layers[0].k_f32.empty(),
+          "stage_wire_bytes default should skip hashing & FP32 expansion");
+    CHECK(mongrelkv_stage_wire_bytes(blob, blob_len, 0, 0, st_dig, err, /*compute_digests=*/true),
+          "stage_wire_bytes with digests: " + err);
+    CHECK(st_dig.crc32 == mk_crc32(blob, blob_len) && st_dig.page_sha256_hex == sha256_hex(blob, blob_len) &&
+              !st_dig.cache_salt.empty(),
+          "stage_wire_bytes(compute_digests=true) digest parity");
+    CHECK(mongrelkv_stage_wire_for_inject(blob, blob_len, 0, 0, st_borrow, err), "stage_wire_for_inject: " + err);
+    CHECK(st_borrow.mkkv.borrowed_wire_ptr == blob && st_borrow.mkkv.wire_owner.empty(),
+          "stage_wire_for_inject must borrow wire without copying");
+
+    // Verify per-row decoder matches canonical mk_mkkv_dequantize_layer 0-ULP across BF16, INT8_G32, INT4_G32!
+    mk_mkkv_page_t ref_page{};
+    CHECK(mk_mkkv_parse(blob, blob_len, 0, &ref_page) == MK_OK, "ref parse");
+    for (size_t li = 0; li < 4u; ++li) {
+      std::vector<float> ref_k(n_el), ref_v(n_el);
+      CHECK(mk_mkkv_dequantize_layer(&ref_page, li, ref_k.data(), ref_v.data(), n_el) == MK_OK, "ref dequant");
+      const StagedMkkvLayer& sl = st_borrow.mkkv.layers[li];
+      for (size_t r = 0; r < static_cast<size_t>(n_tok) * n_kvh; ++r) {
+        float rk[512], rv[512];
+        CHECK(mongrelkv_dequant_mkkv_row_f32(st_borrow.mkkv.raw_wire_base(), sl, false, r, rk, err), "row k: " + err);
+        CHECK(mongrelkv_dequant_mkkv_row_f32(st_borrow.mkkv.raw_wire_base(), sl, true, r, rv, err), "row v: " + err);
+        if (std::memcmp(rk, ref_k.data() + r * hd, hd * sizeof(float)) != 0 ||
+            std::memcmp(rv, ref_v.data() + r * hd, hd * sizeof(float)) != 0) {
+          CHECK(false, "raw-wire row dequant mismatch layer=" + std::to_string(li) + " row=" + std::to_string(r));
+          break;
+        }
+        if (sl.quant == MK_MKKV_QUANT_BF16) {
+          uint16_t direct_bf[512], exp_bf[512];
+          CHECK(mongrelkv_copy_mkkv_bf16_row(st_borrow.mkkv.raw_wire_base(), sl, false, r, direct_bf, err),
+                "copy bf16 row: " + err);
+          for (size_t d = 0; d < hd; ++d) exp_bf[d] = yskn::prim::f32_to_bf16_rne(rk[d]);
+          CHECK(std::memcmp(direct_bf, exp_bf, sizeof(exp_bf)) == 0, "copy bf16 row parity");
+        }
+      }
+    }
+    mk_mkkv_page_free(&ref_page);
+
+    // Negative raw-wire tests: corrupt BF16 NaN (layer 0), INT4 NaN scale (layer 1), INT8 -128 & neg scale (layer 3)
+    {
+      std::vector<uint8_t> bad(blob, blob + blob_len);
+      bad[st_borrow.mkkv.layers[0].k_raw_off + 0] = 0xC0u;
+      bad[st_borrow.mkkv.layers[0].k_raw_off + 1] = 0x7Fu;
+      StagedMongrelKv dummy;
+      CHECK(!mongrelkv_stage_wire_for_inject(bad.data(), bad.size(), 0, 0, dummy, err),
+            "BF16 NaN in raw-wire staging must fail closed");
+    }
+    {
+      std::vector<uint8_t> bad(blob, blob + blob_len);
+      bad[st_borrow.mkkv.layers[1].k_scales_off + 0] = 0x00u;
+      bad[st_borrow.mkkv.layers[1].k_scales_off + 1] = 0x7Cu;  // +Inf FP16 scale
+      StagedMongrelKv dummy;
+      CHECK(!mongrelkv_stage_wire_for_inject(bad.data(), bad.size(), 0, 0, dummy, err),
+            "INT4_G32 Inf scale in raw-wire staging must fail closed");
+    }
+    {
+      std::vector<uint8_t> bad(blob, blob + blob_len);
+      bad[st_borrow.mkkv.layers[3].k_raw_off + 0] = 0x80u;  // -128 non-canonical
+      StagedMongrelKv dummy;
+      CHECK(!mongrelkv_stage_wire_for_inject(bad.data(), bad.size(), 0, 0, dummy, err),
+            "INT8_G32 -128 in raw-wire staging must fail closed");
+    }
+    {
+      std::vector<uint8_t> bad(blob, blob + blob_len);
+      bad[st_borrow.mkkv.layers[3].k_scales_off + 1] |= 0x80u;  // negative FP16 scale
+      StagedMongrelKv dummy;
+      CHECK(!mongrelkv_stage_wire_for_inject(bad.data(), bad.size(), 0, 0, dummy, err),
+            "INT8_G32 negative scale in raw-wire staging must fail closed");
+    }
+
+    // 5. Negative fast manifest-bundle verification tests (HMAC, .raw content_hash, combined checksum, missing .raw)
+    const fs::path tmp = fs::temp_directory_path() / "yskn_mk_fast_verify_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+    const std::string key = "test-hmac-secret-key-0123456789ab";
+    const std::vector<uint8_t> raw_sidecar = {'r', 'a', 'w', '-', 'd', 'a', 't', 'a', '-', '1', '2', '3'};
+    write_all_bytes(tmp / "p.mkkv", blob, blob_len);
+    write_all_bytes(tmp / "p.raw", raw_sidecar.data(), raw_sidecar.size());
+
+    uint8_t csum_dig[32] = {};
+    CHECK(mk_combined_page_checksum(raw_sidecar.data(), raw_sidecar.size(), blob, blob_len, csum_dig) == MK_OK,
+          "combined checksum");
+    auto make_signed_mf = [&](const std::string& chash, const std::string& csum, bool corrupt_hmac) {
+      std::string base =
+          "{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[1,1],"
+          "\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":1,\"valid_to_ts\":0,"
+          "\"content_hash\":\"" + chash + "\",\"source_byte_ranges\":[[0,12]],"
+          "\"tokenizer_fingerprint\":\"tok\",\"token_ids\":[1],\"byte_token_map\":[[0,0]],"
+          "\"embedder_fingerprint\":\"none\",\"representation_kind\":\"mongrel_kv\","
+          "\"model_fingerprint\":\"mod\",\"adapter_fingerprint\":null,\"layer_set\":[5,11,17,23],"
+          "\"shape\":[4,4,4],\"dtype\":\"mixed_v2\",\"quantization\":\"mixed_v2\","
+          "\"position_contract\":\"rope_delta\",\"payload_reference\":\"p.mkkv\","
+          "\"checksum\":\"" + csum + "\",\"enable_thinking\":false}";
+      mk_manifest_t parsed{};
+      CHECK(mk_manifest_parse(reinterpret_cast<const uint8_t*>(base.data()), base.size(), &parsed) == MK_OK,
+            "parse mf for signing");
+      uint8_t* canon = nullptr;
+      size_t canon_len = 0;
+      CHECK(mk_manifest_canonical_signing_json(&parsed, &canon, &canon_len) == MK_OK, "canon json");
+      uint8_t mac[32] = {};
+      CHECK(mk_hmac_sha256(reinterpret_cast<const uint8_t*>(key.data()), key.size(), canon, canon_len, mac) == MK_OK,
+            "sign hmac");
+      mk_free(canon);
+      mk_manifest_free(&parsed);
+      if (corrupt_hmac) mac[0] ^= 0xFFu;
+      std::string signed_mf = base.substr(0, base.size() - 1) +
+                              ",\"manifest_hmac_hex\":\"" + to_hex_lower(mac, 32u) + "\"}";
+      return signed_mf;
+    };
+
+    const std::string good_ch = sha256_hex(raw_sidecar.data(), raw_sidecar.size());
+    const std::string good_cs = to_hex_lower(csum_dig, 32u);
+    MongrelKvConfig mcfg;
+    mcfg.allowed_dirs.push_back(tmp.string());
+    mcfg.hmac_key_raw = key;
+    MongrelKvRequest mreq;
+    mreq.page_path = "p.mkkv";
+    mreq.expected_crc32 = mongrelkv_crc32(blob, blob_len);
+    mreq.expected_sha256_hex = sha256_hex(blob, blob_len);
+
+    // Valid signed bundle -> PASS
+    write_text(tmp / "p.manifest.json", make_signed_mf(good_ch, good_cs, false));
+    StagedMongrelKv out_ok;
+    CHECK(mongrelkv_load_and_stage(mcfg, mreq, out_ok, err), "fast signed bundle must pass: " + err);
+
+    // Bad HMAC -> FAIL
+    write_text(tmp / "p.manifest.json", make_signed_mf(good_ch, good_cs, true));
+    CHECK(!mongrelkv_load_and_stage(mcfg, mreq, out_ok, err), "corrupted HMAC must fail closed");
+
+    // Bad content_hash (valid HMAC over tampered content_hash) -> FAIL
+    std::string bad_ch = good_ch;
+    bad_ch[0] = (bad_ch[0] == 'a') ? 'b' : 'a';
+    write_text(tmp / "p.manifest.json", make_signed_mf(bad_ch, good_cs, false));
+    CHECK(!mongrelkv_load_and_stage(mcfg, mreq, out_ok, err), "tampered .raw content_hash must fail closed");
+
+    // Bad combined checksum -> FAIL
+    std::string bad_cs = good_cs;
+    bad_cs[0] = (bad_cs[0] == 'a') ? 'b' : 'a';
+    write_text(tmp / "p.manifest.json", make_signed_mf(good_ch, bad_cs, false));
+    CHECK(!mongrelkv_load_and_stage(mcfg, mreq, out_ok, err), "tampered combined checksum must fail closed");
+
+    // Bad expected_crc32 / expected_sha256_hex -> FAIL
+    write_text(tmp / "p.manifest.json", make_signed_mf(good_ch, good_cs, false));
+    {
+      MongrelKvRequest bad_crc = mreq;
+      bad_crc.expected_crc32 = *mreq.expected_crc32 ^ 1u;
+      CHECK(!mongrelkv_load_and_stage(mcfg, bad_crc, out_ok, err), "mismatched expected_crc32 must fail closed");
+      MongrelKvRequest bad_sha = mreq;
+      bad_sha.expected_sha256_hex[0] = (bad_sha.expected_sha256_hex[0] == '0') ? '1' : '0';
+      CHECK(!mongrelkv_load_and_stage(mcfg, bad_sha, out_ok, err), "mismatched expected_sha256 must fail closed");
+    }
+
+    // Missing .raw sidecar -> FAIL
+    fs::remove(tmp / "p.raw", ec);
+    CHECK(!mongrelkv_load_and_stage(mcfg, mreq, out_ok, err), "missing .raw sidecar must fail closed");
+
+    fs::remove_all(tmp, ec);
+    mk_free(blob);
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_fast_crc32_and_sha256_parity();
+  test_raw_wire_staging_and_fast_packers_parity();
   test_native_packers_and_transposes();
   test_gemma4_coverage_and_qwen4_slot_indexing();
   const fs::path conf = find_conformance_dir();

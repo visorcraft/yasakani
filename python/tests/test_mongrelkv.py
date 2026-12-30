@@ -985,6 +985,248 @@ class TestMongrelKvHttpEndpoints(unittest.TestCase):
                 arch="qwen4",
             )
 
+    def test_fast_validation_single_read_single_sha256_and_zero_fp32_dequant(self) -> None:
+        """Verify disk page is read ONCE, page SHA-256 & CRC32 run ONCE, and MKKV skips FP32 dequantization."""
+        import hashlib
+        from unittest import mock
+        import zlib
+        from mongrelkv import mkkv as mk_mkkv
+        from mongrelkv import security as mk_sec
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rng = np.random.default_rng(7)
+            layers_kv = {
+                lid: (
+                    (rng.standard_normal((8, 4, 512), dtype=np.float32) * 0.25).astype(np.float32),
+                    (rng.standard_normal((8, 4, 512), dtype=np.float32) * 0.25).astype(np.float32),
+                )
+                for lid in (5, 11, 17, 23)
+            }
+            v2_blob = mk_mkkv.encode_mkkv_v2(
+                scope="fa_5_11_17_23",
+                n_tokens=8,
+                layers_kv=layers_kv,
+                layer_quants={
+                    5: mk_mkkv.KvQuantKind.INT4_G32,
+                    11: mk_mkkv.KvQuantKind.INT4_G32,
+                    17: mk_mkkv.KvQuantKind.INT4_G32,
+                    23: mk_mkkv.KvQuantKind.INT8_G32,
+                },
+                n_kv_heads=4,
+            )
+            page_file = d / "sample_v2.mkkv"
+            page_file.write_bytes(v2_blob)
+            raw_side = b"source-bytes-for-single-read-check"
+            (d / "sample_v2.raw").write_bytes(raw_side)
+            hmac_key = b"unit-test-hmac-key-0123456789abcdef"
+            key_file = d / "hmac.key"
+            key_file.write_bytes(hmac_key + b"\n")
+            os.chmod(key_file, 0o600)
+
+            mf = {
+                "memory_id": 1, "revision_id": 1, "parent_id": None, "lineage_id": 1,
+                "principal_scope": [1, 1], "policy_generation": 1, "transaction_generation": 1,
+                "valid_from_ts": 1, "valid_to_ts": 0,
+                "content_hash": hashlib.sha256(raw_side).hexdigest(),
+                "source_byte_ranges": [[0, len(raw_side)]],
+                "tokenizer_fingerprint": "tok", "token_ids": [1], "byte_token_map": [[0, 0]],
+                "embedder_fingerprint": "none", "representation_kind": "mongrel_kv",
+                "model_fingerprint": "mod", "adapter_fingerprint": None,
+                "layer_set": [5, 11, 17, 23], "shape": [4, 8, 4],
+                "dtype": "mixed_v2", "quantization": "mixed_v2",
+                "position_contract": "rope_delta", "payload_reference": "sample_v2.mkkv",
+                "checksum": mk_sec.compute_combined_page_checksum(raw_side, v2_blob),
+                "enable_thinking": False,
+            }
+            mf["manifest_hmac_hex"] = mk_sec.sign_manifest_hmac(mf, hmac_key)
+            (d / "sample_v2.manifest.json").write_text(json.dumps(mf), encoding="utf-8")
+
+            exp_sha = hashlib.sha256(v2_blob).hexdigest()
+            exp_crc = zlib.crc32(v2_blob) & 0xFFFFFFFF
+            cfg = mongrelkv.MongrelKvConfig(allowed_dirs=(str(d),), hmac_key_file=str(key_file))
+            req = {"mongrel_kv": {"page_path": "sample_v2.mkkv", "sha256": exp_sha, "crc32": f"{exp_crc:08x}"}}
+
+            # Count opens of sample_v2.mkkv, page-sized sha256/crc32 calls, and forbid parse_mkkv / dequantize_mkkv_tensor
+            orig_open = os.open
+            orig_sha256 = hashlib.sha256
+            orig_crc32 = zlib.crc32
+            page_opens = 0
+            page_sha_calls = 0
+            page_crc_calls = 0
+
+            def counting_open(path, *args, **kwargs):
+                nonlocal page_opens
+                if str(path).endswith("sample_v2.mkkv"):
+                    page_opens += 1
+                return orig_open(path, *args, **kwargs)
+
+            def counting_sha256(data=b"", *args, **kwargs):
+                nonlocal page_sha_calls
+                if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == len(v2_blob):
+                    page_sha_calls += 1
+                return orig_sha256(data, *args, **kwargs)
+
+            def counting_crc32(data, *args, **kwargs):
+                nonlocal page_crc_calls
+                if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == len(v2_blob):
+                    page_crc_calls += 1
+                return orig_crc32(data, *args, **kwargs)
+
+            def forbid(*_a, **_kw):
+                raise AssertionError("Eager FP32 MKKV dequantization must NOT run during validation")
+
+            with (
+                mock.patch("os.open", side_effect=counting_open),
+                mock.patch("hashlib.sha256", side_effect=counting_sha256),
+                mock.patch("zlib.crc32", side_effect=counting_crc32),
+                mock.patch.object(mk_mkkv, "parse_mkkv", side_effect=forbid),
+                mock.patch.object(mk_mkkv, "dequantize_mkkv_tensor", side_effect=forbid),
+            ):
+                plan, _ = mongrelkv.validate_mongrel_kv_request(req, cfg, arch="gemma4")
+
+            assert plan is not None
+            self.assertEqual(page_opens, 1, f"expected exactly 1 open of page file, got {page_opens}")
+            self.assertEqual(page_sha_calls, 1, f"expected exactly 1 full-page SHA-256 pass, got {page_sha_calls}")
+            self.assertEqual(page_crc_calls, 1, f"expected exactly 1 full-page CRC32 pass, got {page_crc_calls}")
+            self.assertEqual(plan.page_sha256, exp_sha)
+            self.assertEqual(plan.page_crc32, exp_crc)
+            self.assertEqual(plan.fmt, "MKKV")
+            self.assertEqual(plan.n_tokens, 8)
+            self.assertTrue(plan.is_sparse_global_only)
+            self.assertEqual(plan.raw_bytes, v2_blob)
+
+            # Inline page_b64 must also bypass FP32 dequantization
+            inline_cfg = mongrelkv.MongrelKvConfig(allow_inline=True)
+            inline_req = {
+                "mongrel_kv": {
+                    "page_b64": base64.b64encode(v2_blob).decode("ascii"),
+                    "sha256": exp_sha,
+                    "crc32": exp_crc,
+                }
+            }
+            with (
+                mock.patch.object(mk_mkkv, "parse_mkkv", side_effect=forbid),
+                mock.patch.object(mk_mkkv, "dequantize_mkkv_tensor", side_effect=forbid),
+            ):
+                plan_in, _ = mongrelkv.validate_mongrel_kv_request(inline_req, inline_cfg, arch="gemma4")
+            assert plan_in is not None
+            self.assertEqual(plan_in.page_sha256, exp_sha)
+            self.assertEqual(plan_in.page_crc32, exp_crc)
+
+    def test_fast_mkkv_raw_validation_negative_cases(self) -> None:
+        """Verify zero-dequant raw MKKV validation rejects every malformed / non-finite / non-canonical payload."""
+        from mongrelkv import mkkv as mk_mkkv
+
+        rng = np.random.default_rng(11)
+        layers_kv = {
+            lid: (
+                (rng.standard_normal((2, 4, 512), dtype=np.float32) * 0.25).astype(np.float32),
+                (rng.standard_normal((2, 4, 512), dtype=np.float32) * 0.25).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        v1_bf16 = mk_mkkv.encode_mkkv_v1(
+            scope="fa_5_11_17_23", quant=mk_mkkv.KvQuantKind.BF16, n_tokens=2, layers_kv=layers_kv, n_kv_heads=4
+        )
+        v2_mixed = mk_mkkv.encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=2,
+            layers_kv=layers_kv,
+            layer_quants={
+                5: mk_mkkv.KvQuantKind.BF16,
+                11: mk_mkkv.KvQuantKind.INT8_G32,
+                17: mk_mkkv.KvQuantKind.INT4_G32,
+                23: mk_mkkv.KvQuantKind.INT8_G32,
+            },
+            n_kv_heads=4,
+        )
+        cfg = mongrelkv.MongrelKvConfig(allow_inline=True)
+
+        def assert_rejects(blob: bytes, label: str) -> None:
+            with self.assertRaises(RequestError, msg=f"must reject {label}"):
+                mongrelkv.validate_mongrel_kv_request(
+                    {"mongrel_kv": {"page_b64": base64.b64encode(blob).decode("ascii")}},
+                    cfg,
+                    arch="gemma4",
+                )
+
+        # 1. BF16 NaN (0x7FC0) and +Inf (0x7F80) in first layer payload (after 20B hdr + 24B v1 desc = offset 44)
+        for hi_byte, lo_byte, lbl in ((0x7F, 0xC0, "BF16 NaN"), (0x7F, 0x80, "BF16 +Inf")):
+            b = bytearray(v1_bf16)
+            b[44] = lo_byte
+            b[45] = hi_byte
+            assert_rejects(bytes(b), lbl)
+
+        # 2. Non-zero header flags (bytes 18..20)
+        b_flags = bytearray(v1_bf16)
+        b_flags[18] = 1
+        assert_rejects(bytes(b_flags), "non-zero MKKV flags")
+
+        # 3. Trailing garbage byte
+        assert_rejects(v1_bf16 + b"\x00", "trailing byte")
+
+        # 4. v2 reserved byte non-zero (layer 0 desc at offset 20, reserved0 at offset 26)
+        b_res = bytearray(v2_mixed)
+        b_res[26] = 1
+        assert_rejects(bytes(b_res), "v2 non-zero reserved0")
+
+        # 5. Locate layer 1 (INT8_G32) and layer 2 (INT4_G32) offsets in v2_mixed
+        # Layer 0 (BF16): 24B desc + 2*(2*4*512*2) = 24 + 16384 = 16408
+        l1_off = 20 + 24 + 2 * (2 * 4 * 512 * 2)
+        l1_k_off = l1_off + 24
+        l1_ks_off = l1_k_off + 2 * (2 * 4 * 512)
+        # 5a. INT8_G32 non-canonical -128
+        b_i8 = bytearray(v2_mixed)
+        b_i8[l1_k_off] = 0x80
+        assert_rejects(bytes(b_i8), "INT8_G32 -128")
+        # 5b. INT8_G32 negative FP16 scale
+        b_neg = bytearray(v2_mixed)
+        b_neg[l1_ks_off + 1] |= 0x80
+        assert_rejects(bytes(b_neg), "INT8_G32 negative FP16 scale")
+        # 5c. INT8_G32 NaN FP16 scale
+        b_nan = bytearray(v2_mixed)
+        b_nan[l1_ks_off] = 0x00
+        b_nan[l1_ks_off + 1] = 0x7E
+        assert_rejects(bytes(b_nan), "INT8_G32 NaN FP16 scale")
+        # 5d. INT8_G32 zero scale with non-zero quant element
+        b_zs = bytearray(v2_mixed)
+        b_zs[l1_ks_off] = 0x00
+        b_zs[l1_ks_off + 1] = 0x00
+        b_zs[l1_k_off] = 0x05
+        assert_rejects(bytes(b_zs), "INT8_G32 zero scale with non-zero quant")
+
+        # 6. Layer 2 (INT4_G32): NaN/Inf FP16 scale
+        l2_off = l1_ks_off + 2 * ((2 * 4 * 512 // 32) * 2)
+        l2_ks_off = l2_off + 24 + 2 * (2 * 4 * 512 // 2)
+        b_i4 = bytearray(v2_mixed)
+        b_i4[l2_ks_off] = 0x00
+        b_i4[l2_ks_off + 1] = 0x7C  # +Inf
+        assert_rejects(bytes(b_i4), "INT4_G32 Inf FP16 scale")
+
+        # 7. CRC32 mismatch on valid MKKV fails closed
+        with self.assertRaises(RequestError, msg="must reject wrong crc32"):
+            mongrelkv.validate_mongrel_kv_request(
+                {
+                    "mongrel_kv": {
+                        "page_b64": base64.b64encode(v1_bf16).decode("ascii"),
+                        "crc32": "00000000",
+                    }
+                },
+                cfg,
+                arch="gemma4",
+            )
+
+        # 8. Empty 0-byte disk page fails closed cleanly
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "empty.mkkv").write_bytes(b"")
+            with self.assertRaises(RequestError, msg="must reject 0-byte page file"):
+                mongrelkv.validate_mongrel_kv_request(
+                    {"mongrel_kv": {"page_path": "empty.mkkv"}},
+                    mongrelkv.MongrelKvConfig(allowed_dirs=(td,)),
+                    arch="gemma4",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

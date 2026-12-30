@@ -11,8 +11,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <chrono>
 #include <random>
 
@@ -6578,13 +6581,6 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     if (ml.gdn_state.size() != kGdnSFloats || ml.gdn_conv_state.size() != kGdnConvFloats) {
       throw std::runtime_error("mongrelkv: MHSP GDN state or conv_state element count mismatch");
     }
-    if (!yskn::core::mongrelkv_mhsp_gdn_state_to_qwen4(
-            ml.gdn_state.data(), 32u, 128u, 128u, staged_gdn_s.data() + static_cast<size_t>(i) * kGdnSFloats, err) ||
-        !yskn::core::mongrelkv_mhsp_gdn_conv_to_qwen4(
-            ml.gdn_conv_state.data(), 3u, 8192u, staged_gdn_conv.data() + static_cast<size_t>(i) * kGdnConvFloats,
-            err)) {
-      throw std::runtime_error(err);
-    }
   }
 
   // Stage PLE conv state [8192, 9] + ple_ctx2[2] (left-padded with ple_meta_.eos_id).
@@ -6610,10 +6606,16 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     ple_ctx2_new[1] = page.tok_hist[0];
   }
 
-  // Stage QSA KV (both 4-bit RotG4 + exact rotated BF16 sink/ring AND BF16 mode) + FP8 Indexer + tail sum on host.
+  // Stage QSA KV (both 4-bit RotG4 + exact rotated BF16 sink/ring AND direct BF16 mode) + FP8 Indexer + tail sum
+  // in parallel across layers/tiles with ZERO full-layer FP32 expansion!
   const size_t kv_elems = static_cast<size_t>(n_pos) * 2u * 256u;
   const size_t n_pool = static_cast<size_t>(n_pos / 4);
-  std::vector<float> k_f32(kv_elems), v_f32(kv_elems);
+  if (hdr.kv_type != MK_HYBRID_KV_F16 && hdr.kv_type != MK_HYBRID_KV_Q8_0) {
+    throw std::runtime_error("mongrelkv: unsupported MHSP QSA kv_type");
+  }
+  const size_t exp_kv_bytes = (hdr.kv_type == MK_HYBRID_KV_F16)
+                                  ? (static_cast<size_t>(n_pos) * 2u * 256u * 2u)
+                                  : (static_cast<size_t>(n_pos) * 2u * (256u / 32u) * 34u);
 
   struct StagedQsaHost {
     // BF16 mode
@@ -6633,6 +6635,20 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
   };
   std::vector<StagedQsaHost> staged_qsa(static_cast<size_t>(n_qsa_base_));
 
+  enum class PackTaskKind : uint8_t { GdnLayer = 0, QsaKvTile = 1, QsaIndexer = 2 };
+  struct PackTask {
+    PackTaskKind kind = PackTaskKind::GdnLayer;
+    int idx = 0;
+    int32_t t_begin = 0;
+    int32_t t_end = 0;
+  };
+  std::vector<PackTask> tasks;
+  constexpr int32_t kTokenTile = 64;
+
+  for (int i = 0; i < n_gdn_base_; ++i) {
+    tasks.push_back(PackTask{PackTaskKind::GdnLayer, i, 0, 0});
+  }
+
   for (int q = 0; q < n_qsa_base_; ++q) {
     const yskn::core::StagedMhspLayer& ml = *qsa_layers[static_cast<size_t>(q)];
     if ((ml.row.presence & MK_MHSP_PRESENCE_KV) == 0 || (ml.row.presence & MK_MHSP_PRESENCE_INDEXER) == 0) {
@@ -6641,27 +6657,17 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     if (ml.row.pool_stride != 4u) {
       throw std::runtime_error("mongrelkv: YASAKANI Qwen4 QSA indexer requires pool_stride == 4");
     }
-    if (mk_hybrid_kv_dequantize(ml.k_bytes.data(), ml.k_bytes.size(), hdr.kv_type, page.envelope.n_pos, 2u, 256u,
-                                k_f32.data(), kv_elems) != MK_OK ||
-        mk_hybrid_kv_dequantize(ml.v_bytes.data(), ml.v_bytes.size(), hdr.kv_type, page.envelope.n_pos, 2u, 256u,
-                                v_f32.data(), kv_elems) != MK_OK) {
+    if (ml.k_bytes.size() != exp_kv_bytes || ml.v_bytes.size() != exp_kv_bytes) {
       throw std::runtime_error("mongrelkv: failed dequantizing MHSP QSA KV tensor");
+    }
+    if (ml.indexer_pooled_keys.size() != n_pool * 128u) {
+      throw std::runtime_error("mongrelkv: MHSP indexer_pooled_keys length mismatch");
     }
 
     StagedQsaHost& dst = staged_qsa[static_cast<size_t>(q)];
     if (!use_rotg4_) {
       dst.k_bf16.resize(kv_elems);
       dst.v_bf16.resize(kv_elems);
-      for (int32_t t = 0; t < n_pos; ++t) {
-        for (int h = 0; h < 2; ++h) {
-          const size_t src_off = (static_cast<size_t>(t) * 2u + static_cast<size_t>(h)) * 256u;
-          const size_t dst_off = (static_cast<size_t>(h) * static_cast<size_t>(n_pos) + static_cast<size_t>(t)) * 256u;
-          if (!yskn::core::mongrelkv_pack_qwen4_bf16_256(k_f32.data() + src_off, dst.k_bf16.data() + dst_off, err) ||
-              !yskn::core::mongrelkv_pack_qwen4_bf16_256(v_f32.data() + src_off, dst.v_bf16.data() + dst_off, err)) {
-            throw std::runtime_error(err);
-          }
-        }
-      }
     } else {
       dst.kp.resize(2u * static_cast<size_t>(n_pos) * 128u);
       dst.vp.resize(dst.kp.size());
@@ -6672,49 +6678,154 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
       dst.kring.assign(2u * Q4RotG4Layer::kRing * 256u, 0u);
       dst.vring.assign(2u * Q4RotG4Layer::kRing * 256u, 0u);
       dst.rtag.assign(Q4RotG4Layer::kRing, 0);
-      const int32_t ring_begin = std::max<int32_t>(0, n_pos - Q4RotG4Layer::kRing);
-      uint16_t krot_bf[256], vrot_bf[256];
-      for (int32_t t = 0; t < n_pos; ++t) {
-        for (int h = 0; h < 2; ++h) {
-          const size_t src_off = (static_cast<size_t>(t) * 2u + static_cast<size_t>(h)) * 256u;
-          const size_t ht = static_cast<size_t>(h) * static_cast<size_t>(n_pos) + static_cast<size_t>(t);
-          if (!yskn::core::mongrelkv_pack_qwen4_rotg4_256(k_f32.data() + src_off, dst.kp.data() + ht * 128u,
-                                                          dst.ks[ht], krot_bf, err) ||
-              !yskn::core::mongrelkv_pack_qwen4_rotg4_256(v_f32.data() + src_off, dst.vp.data() + ht * 128u,
-                                                          dst.vs[ht], vrot_bf, err)) {
-            throw std::runtime_error(err);
-          }
-          if (t < Q4RotG4Layer::kSinks) {
-            const size_t s_off = (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u;
-            std::memcpy(dst.ksink.data() + s_off, krot_bf, sizeof(krot_bf));
-            std::memcpy(dst.vsink.data() + s_off, vrot_bf, sizeof(vrot_bf));
-          }
-          if (t >= ring_begin) {
-            const int rslot = t & Q4RotG4Layer::kRingMask;
-            const size_t r_off = (static_cast<size_t>(h) * Q4RotG4Layer::kRing + static_cast<size_t>(rslot)) * 256u;
-            std::memcpy(dst.kring.data() + r_off, krot_bf, sizeof(krot_bf));
-            std::memcpy(dst.vring.data() + r_off, vrot_bf, sizeof(vrot_bf));
-            if (h == 0) dst.rtag[static_cast<size_t>(rslot)] = t + 1;
-          }
-        }
-      }
-    }
-
-    if (ml.indexer_pooled_keys.size() != n_pool * 128u) {
-      throw std::runtime_error("mongrelkv: MHSP indexer_pooled_keys length mismatch");
     }
     dst.idx_fp8.resize(n_pool * 128u);
     dst.idx_sc.resize(n_pool);
-    for (size_t g_idx = 0; g_idx < n_pool; ++g_idx) {
-      if (!yskn::core::mongrelkv_pack_qwen4_idx_fp8_128(ml.indexer_pooled_keys.data() + g_idx * 128u,
-                                                        dst.idx_fp8.data() + g_idx * 128u, dst.idx_sc[g_idx], err)) {
-        throw std::runtime_error(err);
+
+    for (int32_t t0 = 0; t0 < n_pos; t0 += kTokenTile) {
+      tasks.push_back(PackTask{PackTaskKind::QsaKvTile, q, t0, std::min(n_pos, t0 + kTokenTile)});
+    }
+    tasks.push_back(PackTask{PackTaskKind::QsaIndexer, q, 0, 0});
+  }
+
+  // Execute all GDN transposes, QSA KV direct/RotG4 tiles, and QSA FP8 indexer packing across exception-safe JoinAll workers.
+  {
+    struct JoinAll {
+      std::vector<std::thread> threads;
+      JoinAll() = default;
+      JoinAll(const JoinAll&) = delete;
+      JoinAll& operator=(const JoinAll&) = delete;
+      ~JoinAll() {
+        for (std::thread& t : threads) {
+          if (t.joinable()) t.join();
+        }
       }
+    };
+
+    const int32_t ring_begin = std::max<int32_t>(0, n_pos - Q4RotG4Layer::kRing);
+    const size_t hw = std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
+    const size_t n_workers = std::min<size_t>(hw, tasks.size());
+    std::atomic<size_t> next_task{0u};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    std::string first_err;
+    std::exception_ptr first_exc;
+
+    auto run_task = [&](const PackTask& task, std::string& lerr) -> bool {
+      if (task.kind == PackTaskKind::GdnLayer) {
+        const yskn::core::StagedMhspLayer& ml = *gdn_layers[static_cast<size_t>(task.idx)];
+        return yskn::core::mongrelkv_mhsp_gdn_state_to_qwen4(
+                   ml.gdn_state.data(), 32u, 128u, 128u,
+                   staged_gdn_s.data() + static_cast<size_t>(task.idx) * kGdnSFloats, lerr) &&
+               yskn::core::mongrelkv_mhsp_gdn_conv_to_qwen4(
+                   ml.gdn_conv_state.data(), 3u, 8192u,
+                   staged_gdn_conv.data() + static_cast<size_t>(task.idx) * kGdnConvFloats, lerr);
+      }
+      if (task.kind == PackTaskKind::QsaIndexer) {
+        const yskn::core::StagedMhspLayer& ml = *qsa_layers[static_cast<size_t>(task.idx)];
+        StagedQsaHost& dst = staged_qsa[static_cast<size_t>(task.idx)];
+        for (size_t g_idx = 0; g_idx < n_pool; ++g_idx) {
+          if (!yskn::core::mongrelkv_pack_qwen4_idx_fp8_128(ml.indexer_pooled_keys.data() + g_idx * 128u,
+                                                            dst.idx_fp8.data() + g_idx * 128u, dst.idx_sc[g_idx], lerr)) {
+            return false;
+          }
+        }
+        return yskn::core::mongrelkv_extract_qwen4_idx_tail(ml.indexer_ring, page.envelope.n_pos, 4u, 128u,
+                                                            dst.tail_k, dst.tail_pos0, dst.tail_len, lerr);
+      }
+      // PackTaskKind::QsaKvTile: direct row-wise decode + pack (ZERO full-layer FP32 expansion).
+      const yskn::core::StagedMhspLayer& ml = *qsa_layers[static_cast<size_t>(task.idx)];
+      StagedQsaHost& dst = staged_qsa[static_cast<size_t>(task.idx)];
+      if (!use_rotg4_) {
+        for (int32_t t = task.t_begin; t < task.t_end; ++t) {
+          for (int h = 0; h < 2; ++h) {
+            const size_t row_idx = static_cast<size_t>(t) * 2u + static_cast<size_t>(h);
+            const size_t dst_off =
+                (static_cast<size_t>(h) * static_cast<size_t>(n_pos) + static_cast<size_t>(t)) * 256u;
+            if (!yskn::core::mongrelkv_hybrid_kv_row_to_bf16(ml.k_bytes.data(), hdr.kv_type, row_idx, 256u,
+                                                             dst.k_bf16.data() + dst_off, lerr) ||
+                !yskn::core::mongrelkv_hybrid_kv_row_to_bf16(ml.v_bytes.data(), hdr.kv_type, row_idx, 256u,
+                                                             dst.v_bf16.data() + dst_off, lerr)) {
+              return false;
+            }
+          }
+        }
+      } else {
+        float k_row[256];
+        float v_row[256];
+        for (int32_t t = task.t_begin; t < task.t_end; ++t) {
+          const bool need_sink = (t < Q4RotG4Layer::kSinks);
+          const bool need_ring = (t >= ring_begin);
+          const int rslot = t & Q4RotG4Layer::kRingMask;
+          for (int h = 0; h < 2; ++h) {
+            const size_t row_idx = static_cast<size_t>(t) * 2u + static_cast<size_t>(h);
+            const size_t ht = static_cast<size_t>(h) * static_cast<size_t>(n_pos) + static_cast<size_t>(t);
+            if (!yskn::core::mongrelkv_dequant_hybrid_kv_row_f32(ml.k_bytes.data(), hdr.kv_type, row_idx, 256u, k_row,
+                                                                 lerr) ||
+                !yskn::core::mongrelkv_dequant_hybrid_kv_row_f32(ml.v_bytes.data(), hdr.kv_type, row_idx, 256u, v_row,
+                                                                 lerr)) {
+              return false;
+            }
+            uint16_t* const dst_kbf =
+                need_ring ? (dst.kring.data() + (static_cast<size_t>(h) * Q4RotG4Layer::kRing + static_cast<size_t>(rslot)) * 256u)
+                          : (need_sink ? (dst.ksink.data() + (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u)
+                                       : nullptr);
+            uint16_t* const dst_vbf =
+                need_ring ? (dst.vring.data() + (static_cast<size_t>(h) * Q4RotG4Layer::kRing + static_cast<size_t>(rslot)) * 256u)
+                          : (need_sink ? (dst.vsink.data() + (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u)
+                                       : nullptr);
+            if (!yskn::core::mongrelkv_pack_qwen4_rotg4_256_inplace(k_row, dst.kp.data() + ht * 128u, dst.ks[ht],
+                                                                    dst_kbf, /*already_finite=*/true, lerr) ||
+                !yskn::core::mongrelkv_pack_qwen4_rotg4_256_inplace(v_row, dst.vp.data() + ht * 128u, dst.vs[ht],
+                                                                    dst_vbf, /*already_finite=*/true, lerr)) {
+              return false;
+            }
+            if (need_sink && need_ring) {
+              const size_t s_off = (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u;
+              std::memcpy(dst.ksink.data() + s_off, dst_kbf, 256u * sizeof(uint16_t));
+              std::memcpy(dst.vsink.data() + s_off, dst_vbf, 256u * sizeof(uint16_t));
+            }
+            if (need_ring && h == 0) dst.rtag[static_cast<size_t>(rslot)] = t + 1;
+          }
+        }
+      }
+      return true;
+    };
+
+    auto worker = [&]() {
+      std::string lerr;
+      try {
+        for (;;) {
+          if (failed.load(std::memory_order_relaxed)) break;
+          const size_t ti = next_task.fetch_add(1u, std::memory_order_relaxed);
+          if (ti >= tasks.size()) break;
+          lerr.clear();
+          if (!run_task(tasks[ti], lerr)) {
+            if (!failed.exchange(true, std::memory_order_acq_rel)) {
+              std::lock_guard<std::mutex> lk(err_mu);
+              first_err = lerr;
+            }
+            break;
+          }
+        }
+      } catch (...) {
+        if (!failed.exchange(true, std::memory_order_acq_rel)) {
+          std::lock_guard<std::mutex> lk(err_mu);
+          first_exc = std::current_exception();
+        }
+      }
+    };
+
+    if (n_workers <= 1u) {
+      worker();
+    } else {
+      JoinAll pool;
+      pool.threads.reserve(n_workers - 1u);
+      for (size_t w = 1u; w < n_workers; ++w) pool.threads.emplace_back(worker);
+      worker();
     }
-    if (!yskn::core::mongrelkv_extract_qwen4_idx_tail(ml.indexer_ring, page.envelope.n_pos, 4u, 128u, dst.tail_k,
-                                                      dst.tail_pos0, dst.tail_len, err)) {
-      throw std::runtime_error(err);
-    }
+    if (first_exc) std::rethrow_exception(first_exc);
+    if (failed.load(std::memory_order_acquire)) throw std::runtime_error(first_err);
   }
 
   // Phase 2: Atomic GPU commit (reserve KV, sync streams, upload GDN/PLE/QSA/Indexer, reset DFlash2/Hybrid/Logits).
