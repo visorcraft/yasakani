@@ -17,6 +17,20 @@ if(NOT MONGRELKV_INCLUDE_DIR)
 endif()
 
 if(NOT MONGRELKV_INCLUDE_DIR OR NOT EXISTS "${MONGRELKV_INCLUDE_DIR}/mongrelkv.h")
+  include(FetchContent)
+  FetchContent_Declare(
+    mongrelkv
+    GIT_REPOSITORY https://github.com/visorcraft/MongrelKV.git
+    GIT_TAG v1.0.0
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(mongrelkv)
+  if(EXISTS "${mongrelkv_SOURCE_DIR}/c/mongrelkv.h")
+    set(MONGRELKV_INCLUDE_DIR "${mongrelkv_SOURCE_DIR}/c")
+  endif()
+endif()
+
+if(NOT MONGRELKV_INCLUDE_DIR OR NOT EXISTS "${MONGRELKV_INCLUDE_DIR}/mongrelkv.h")
   message(FATAL_ERROR
     "Could not locate canonical mongrelkv.h.\n"
     "Pass -DMONGRELKV_INCLUDE_DIR=/path/to/mongrelkv/c or set MONGRELKV_INCLUDE_DIR in the environment "
