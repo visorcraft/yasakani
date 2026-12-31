@@ -136,7 +136,7 @@ struct G4GraphCaptureGuard {
   }
 };
 
-constexpr int G4_PIN_IDS = 0, G4_PIN_AM = 2048, G4_PIN_TI = 4096, G4_PIN_VT = 22528, G4_PIN_GT = 22800, G4_PIN_HB = 22900, G4_PIN_N = 23040;
+constexpr int G4_PIN_IDS = 0, G4_PIN_AM = 2048, G4_PIN_TI = 4096, G4_PIN_VT = 22528, G4_PIN_GT = 22800, G4_PIN_HB = 22900, G4_PIN_SWA_SKIP = 23000, G4_PIN_N = 23040;
 constexpr int G4_PINF_TV = 0, G4_PINF_NLL = 16384, G4_PINF_N = 18432;
 constexpr int G4_HEAD_NONE = 0, G4_HEAD_LAST = 1, G4_HEAD_ALL = 2;
 
@@ -216,6 +216,10 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   if (sh_sparse_ > 0 && sh_sparse_ % sh_step_) sh_sparse_ = ((sh_sparse_ + sh_step_ - 1) / sh_step_) * sh_step_;
   sh_min_ = std::max(0, ienv("YSKN_SNAP_MIN", 8192));
   sh_fill_gaps_ = ienv("YSKN_SNAP_FILL_GAPS", 1) != 0;
+  {
+    const int mk_cache_mb = ienv("YSKN_MONGRELKV_GPU_CACHE_MB", 256);
+    mk_gpu_cache_max_bytes_ = (mk_cache_mb > 0) ? (static_cast<size_t>(mk_cache_mb) * 1024u * 1024u) : 0u;
+  }
 
   int dev = 0; cudaGetDevice(&dev);
   { cudaDeviceProp dp{}; if (cudaGetDeviceProperties(&dp, dev) == cudaSuccess) {
@@ -411,6 +415,7 @@ EngineGemma4::EngineGemma4(const std::string& path, int max_ctx, int flags) : fl
   top_idx_ = dz_g4<int>((size_t)M * 8 * 4);
 
   d_pos_ = dz_g4<int>(4);
+  d_swa_skip_ = dz_g4<int>(2 * sizeof(int));
   d_toks_ = dz_g4<int>((size_t)M * 4);
   d_next8_ = dz_g4<int>((size_t)M * 4);
   d_target8_ = dz_g4<int>((size_t)M * 4);
@@ -469,6 +474,10 @@ EngineGemma4::~EngineGemma4() {
 void EngineGemma4::release_resources() noexcept {
   if (st_) (void)cudaStreamSynchronize(st_);
   drop_graphs();
+  clear_mongrel_kv_cache();
+  if (ev_mk_stage_done_) { (void)cudaEventDestroy(ev_mk_stage_done_); ev_mk_stage_done_ = nullptr; }
+  mk_stage_busy_ = false;
+  if (h_mk_stage_) { (void)cudaFreeHost(h_mk_stage_); h_mk_stage_ = nullptr; h_mk_stage_cap_ = 0; }
   snap_free();
   steer_.clear();
   if (steer_buf_) { (void)cudaFree(steer_buf_); steer_buf_ = nullptr; }
@@ -495,11 +504,9 @@ static void check_state_cuda(cudaError_t status, const char* where) {
 
 void EngineGemma4::reset() {
   check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::reset");
-  if (swa_skip_lo_ != 0 || swa_skip_hi_ != 0) {
-    swa_skip_lo_ = 0;
-    swa_skip_hi_ = 0;
-    drop_graphs();
-  }
+  swa_skip_lo_ = 0;
+  swa_skip_hi_ = 0;
+  swa_skip_dirty_ = false;
   snap_drop();
   live_drop();
   pos_ = 0; last_M_ = 0; wk_set_ = false; ++sh_epoch_;
@@ -508,6 +515,7 @@ void EngineGemma4::reset() {
   auto zero = [&](void* dst, size_t bytes) {
     check_state_cuda(cudaMemsetAsync(dst, 0, bytes, st_), "EngineGemma4::reset");
   };
+  zero(d_swa_skip_, 2u * sizeof(int));
   zero(part_, part_i64_ * sizeof(long long));
   zero(head_part_, (size_t)Mmax_ * V_ * sizeof(long long));
   zero(norm_cnt_, (size_t)Pmax_ * sizeof(unsigned));
@@ -654,7 +662,7 @@ void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool 
                             Y.q.signs_out, Y.k.signs_out, Y.v.signs_out, Y.qn, Y.kn, eps_,
                             inv_sl_, d_pos_, wk, M, q16_, Y.kc, Y.vc, st_);
       launch_g4_attn_sl(q16_, Y.kc, Y.vc, d_pos_, wk, M, pm_, pl_, pacc_, Y.o.signs_in, qx_, alpha_, lo, st_,
-                        swa_skip_lo_, swa_skip_hi_);
+                        d_swa_skip_);
     } else {
       gemv_xsm({&Y.q, &Y.k}, M);
       launch_g4_qkv_gl_post(reinterpret_cast<long long*>(Y.q.part), reinterpret_cast<long long*>(Y.k.part),
@@ -766,6 +774,7 @@ void EngineGemma4::pass_body(int M, bool advance, int upto, int head_mode, bool 
 
 void EngineGemma4::run_pass(int M, bool advance, int head_mode, bool topk, bool nll, bool use_graph) {
   snap_note_dirty(pos_ + M);
+  if (swa_skip_dirty_) sync_swa_skip_device();
   wk_now_ = opt_lo_ && M <= 16 && head_mode == G4_HEAD_ALL && !advance && !nll;
   if (!use_graph || M > Mmax_ || nll) {
     pass_body(M, advance, nlayers_, head_mode, topk, nll);
@@ -1916,16 +1925,422 @@ int EngineGemma4::bdraft_cands(int32_t* ids, float* vals) {
   return BDR_J;
 }
 
+void EngineGemma4::sync_swa_skip_device() {
+  if (!d_swa_skip_ || !h_pin_) return;
+  int32_t* slot = h_pin_ + G4_PIN_SWA_SKIP + 2 * (swa_skip_slot_++ & 3);
+  slot[0] = swa_skip_lo_;
+  slot[1] = swa_skip_hi_;
+  check_state_cuda(
+      cudaMemcpyAsync(d_swa_skip_, slot, 2u * sizeof(int32_t), cudaMemcpyHostToDevice, st_),
+      "EngineGemma4::sync_swa_skip_device");
+  swa_skip_dirty_ = false;
+}
+
 void EngineGemma4::clear_mongrel_kv() {
-  if (swa_skip_lo_ != 0 || swa_skip_hi_ != 0) {
+  if (swa_skip_lo_ != 0 || swa_skip_hi_ != 0 || swa_skip_dirty_) {
     swa_skip_lo_ = 0;
     swa_skip_hi_ = 0;
-    drop_graphs();
+    sync_swa_skip_device();
   }
+}
+
+void EngineGemma4::clear_mongrel_kv_cache() noexcept {
+  if (mk_gpu_lru_.empty()) {
+    mk_gpu_index_.clear();
+    mk_gpu_cache_bytes_ = 0;
+    return;
+  }
+  if (st_) (void)cudaStreamSynchronize(st_);
+  for (G4HydratedEntry& e : mk_gpu_lru_) {
+    if (e.dev_buf) {
+      (void)cudaFree(e.dev_buf);
+      e.dev_buf = nullptr;
+    }
+  }
+  mk_gpu_index_.clear();
+  mk_gpu_lru_.clear();
+  mk_gpu_cache_bytes_ = 0;
+}
+
+uint8_t* EngineGemma4::ensure_mk_stage(size_t need_bytes) {
+  if (need_bytes == 0u) return h_mk_stage_;
+  if (mk_stage_busy_ && ev_mk_stage_done_) {
+    check_state_cuda(cudaEventSynchronize(ev_mk_stage_done_), "EngineGemma4::ensure_mk_stage sync");
+    mk_stage_busy_ = false;
+  }
+  if (need_bytes > kG4MaxPinnedStageBytes) return nullptr;
+  if (!ev_mk_stage_done_) {
+    check_state_cuda(cudaEventCreateWithFlags(&ev_mk_stage_done_, cudaEventDisableTiming),
+                     "EngineGemma4::ensure_mk_stage event");
+  }
+  if (need_bytes > h_mk_stage_cap_) {
+    const size_t alloc_sz = std::min<size_t>(kG4MaxPinnedStageBytes,
+                                             std::max<size_t>(need_bytes, (need_bytes + 4095u) & ~size_t(4095u)));
+    uint8_t* new_buf = nullptr;
+    const cudaError_t e = cudaMallocHost(&new_buf, alloc_sz);
+    if (e != cudaSuccess || !new_buf) {
+      (void)cudaGetLastError();
+      throw std::runtime_error(std::string("mongrelkv: pinned staging allocation failed: ") + cudaGetErrorString(e));
+    }
+    if (h_mk_stage_) (void)cudaFreeHost(h_mk_stage_);
+    h_mk_stage_ = new_buf;
+    h_mk_stage_cap_ = alloc_sz;
+  }
+  return h_mk_stage_;
+}
+
+void EngineGemma4::rollback_mongrel_kv_phase2(const std::vector<std::pair<void*, size_t>>& written_spans) noexcept {
+  if (st_) (void)cudaStreamSynchronize(st_);
+  mk_stage_busy_ = false;
+  for (const auto& sp : written_spans) {
+    if (sp.first && sp.second > 0u) {
+      (void)cudaMemsetAsync(sp.first, 0, sp.second, st_);
+    }
+  }
+  swa_skip_lo_ = 0;
+  swa_skip_hi_ = 0;
+  swa_skip_dirty_ = false;
+  if (d_swa_skip_) (void)cudaMemsetAsync(d_swa_skip_, 0, 2u * sizeof(int), st_);
+  pos_ = 0;
+  last_M_ = 0;
+  wk_set_ = false;
+  ++sh_epoch_;
+  snap_drop();
+  live_drop();
+  if (d_pos_) launch_set_int(d_pos_, 0, st_);
+  if (part_ && part_i64_ > 0u) (void)cudaMemsetAsync(part_, 0, part_i64_ * sizeof(long long), st_);
+  if (head_part_) (void)cudaMemsetAsync(head_part_, 0, (size_t)Mmax_ * V_ * sizeof(long long), st_);
+  if (norm_cnt_) (void)cudaMemsetAsync(norm_cnt_, 0, (size_t)Pmax_ * sizeof(unsigned), st_);
+  if (norm_ep_) (void)cudaMemsetAsync(norm_ep_, 0, (size_t)Pmax_ * sizeof(unsigned), st_);
+  if (bdr_.on) {
+    for (int i = 0; i < 5; ++i) {
+      if (bdr_.rk[i]) (void)cudaMemsetAsync(bdr_.rk[i], 0, (size_t)16 * 2048 * 256 * 2, st_);
+      if (bdr_.rv[i]) (void)cudaMemsetAsync(bdr_.rv[i], 0, (size_t)16 * 2048 * 256 * 2, st_);
+    }
+  }
+  if (st_) (void)cudaStreamSynchronize(st_);
+  (void)cudaGetLastError();
+}
+
+void EngineGemma4::commit_g4_hydrated(const uint8_t* src_base, bool src_is_device, bool src_is_pinned_slab,
+                                      G4HydratedEntry& layout, int64_t pos0, const G4HydratedKey* cache_key_to_insert,
+                                      int32_t* out_n_tokens, int32_t* out_swa_sparse) {
+  const int64_t n_tok = layout.n_tok;
+  if (pos0 < 0 || n_tok <= 0 || pos0 != static_cast<int64_t>(pos_) || pos0 + n_tok > static_cast<int64_t>(max_ctx_)) {
+    throw std::runtime_error("mongrelkv: Gemma 4 MKKV pos_offset must equal current position and fit within max_ctx");
+  }
+
+  // Optional bounded GPU cache allocation (outside DevMemScope -> zero whole-device syncs; OOM degrades gracefully).
+  uint8_t* cached_dev = nullptr;
+  const bool want_cache = (!src_is_device && cache_key_to_insert != nullptr && mk_gpu_cache_max_bytes_ > 0u &&
+                           mk_gpu_cache_max_entries_ > 0u && layout.dev_bytes > 0u &&
+                           layout.dev_bytes <= mk_gpu_cache_max_bytes_);
+  if (want_cache) {
+    bool evicted = false;
+    while (!mk_gpu_lru_.empty() &&
+           (mk_gpu_lru_.size() >= mk_gpu_cache_max_entries_ ||
+            mk_gpu_cache_bytes_ + layout.dev_bytes > mk_gpu_cache_max_bytes_)) {
+      if (!evicted && st_) {
+        check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::inject_mongrel_kv evict sync");
+        evicted = true;
+      }
+      G4HydratedEntry& victim = mk_gpu_lru_.back();
+      mk_gpu_index_.erase(victim.key);
+      if (victim.dev_buf) (void)cudaFree(victim.dev_buf);
+      mk_gpu_cache_bytes_ -= victim.dev_bytes;
+      mk_gpu_lru_.pop_back();
+    }
+    if (cudaMalloc(&cached_dev, layout.dev_bytes) != cudaSuccess || !cached_dev) {
+      cached_dev = nullptr;
+      (void)cudaGetLastError();
+    }
+  }
+
+  // Drain stream before Phase 2 mutations.
+  try {
+    check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::inject_mongrel_kv sync");
+  } catch (...) {
+    if (cached_dev) (void)cudaFree(cached_dev);
+    throw;
+  }
+
+  std::vector<std::pair<void*, size_t>> written_spans;
+  written_spans.reserve(layout.gl_spans.size() * 48u + layout.sl_spans.size() * 64u + 16u);
+
+  struct Phase2Guard {
+    EngineGemma4* self = nullptr;
+    std::vector<std::pair<void*, size_t>>* spans = nullptr;
+    uint8_t** pending_cache_dev = nullptr;
+    bool committed = false;
+    ~Phase2Guard() noexcept {
+      if (!committed && self) {
+        if (pending_cache_dev && *pending_cache_dev) {
+          if (self->st_) (void)cudaStreamSynchronize(self->st_);
+          (void)cudaFree(*pending_cache_dev);
+          *pending_cache_dev = nullptr;
+        }
+        self->rollback_mongrel_kv_phase2(*spans);
+      }
+    }
+  } guard{this, &written_spans, &cached_dev, false};
+
+  auto pinned_chunked_h2d = [&](void* dst_dev, const uint8_t* src_host, size_t bytes, const char* where) {
+    if (bytes == 0u) return;
+    constexpr size_t kChunk = 4u * 1024u * 1024u;
+    size_t off = 0u;
+    while (off < bytes) {
+      const size_t n = std::min<size_t>(kChunk, bytes - off);
+      uint8_t* slab = ensure_mk_stage(n);
+      std::memcpy(slab, src_host + off, n);
+      check_state_cuda(cudaMemcpyAsync(static_cast<uint8_t*>(dst_dev) + off, slab, n, cudaMemcpyHostToDevice, st_),
+                       where);
+      if (ev_mk_stage_done_) {
+        check_state_cuda(cudaEventRecord(ev_mk_stage_done_, st_), "inject chunk event");
+        mk_stage_busy_ = true;
+      }
+      off += n;
+    }
+  };
+
+  const uint8_t* mat_base = src_base;
+  bool mat_is_device = src_is_device;
+  bool mat_is_pinned = src_is_pinned_slab;
+
+  // Single contiguous pinned H2D upload into GPU cache, then fast GPU D2D fan-out into layer KV slots.
+  if (cached_dev != nullptr) {
+    if (src_is_pinned_slab) {
+      check_state_cuda(cudaMemcpyAsync(cached_dev, src_base, layout.dev_bytes, cudaMemcpyHostToDevice, st_),
+                       "inject g4 cache h2d");
+      if (ev_mk_stage_done_) {
+        check_state_cuda(cudaEventRecord(ev_mk_stage_done_, st_), "inject g4 stage event");
+        mk_stage_busy_ = true;
+      }
+    } else {
+      pinned_chunked_h2d(cached_dev, src_base, layout.dev_bytes, "inject g4 cache chunk h2d");
+    }
+    mat_base = cached_dev;
+    mat_is_device = true;
+    mat_is_pinned = false;
+  }
+
+  auto copy_to_kv = [&](void* dst_dev, size_t src_off, size_t bytes, const char* where) {
+    if (bytes == 0u) return;
+    written_spans.emplace_back(dst_dev, bytes);
+    if (mat_is_device) {
+      check_state_cuda(cudaMemcpyAsync(dst_dev, mat_base + src_off, bytes, cudaMemcpyDeviceToDevice, st_), where);
+    } else if (mat_is_pinned) {
+      check_state_cuda(cudaMemcpyAsync(dst_dev, mat_base + src_off, bytes, cudaMemcpyHostToDevice, st_), where);
+    } else {
+      pinned_chunked_h2d(dst_dev, mat_base + src_off, bytes, where);
+    }
+  };
+
+  snap_drop();
+  live_drop();
+  last_M_ = 0;
+  wk_set_ = false;
+  ++sh_epoch_;
+  if (bdr_.on) {
+    for (int i = 0; i < 5; ++i) {
+      check_state_cuda(cudaMemsetAsync(bdr_.rk[i], 0, (size_t)16 * 2048 * 256 * 2, st_), "inject clear bdr rk");
+      check_state_cuda(cudaMemsetAsync(bdr_.rv[i], 0, (size_t)16 * 2048 * 256 * 2, st_), "inject clear bdr rv");
+    }
+  }
+
+  const size_t n_sink = layout.n_sink;
+  const size_t n_ring = layout.n_ring;
+  const size_t gl_ring_slot0 = static_cast<size_t>(layout.ring_start % G4_ROTG4_RING_CAP);
+  const size_t gl_ring_first = std::min(n_ring, static_cast<size_t>(G4_ROTG4_RING_CAP) - gl_ring_slot0);
+  const size_t gl_ring_second = n_ring - gl_ring_first;
+
+  for (const G4HydratedGlobalSpan& pl : layout.gl_spans) {
+    G4Layer& Y = L_[static_cast<size_t>(pl.lid)];
+    for (int h = 0; h < G4_GL_KVH; ++h) {
+      const size_t dst_row0 = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_) + static_cast<size_t>(pos0);
+      const size_t src_row0 = static_cast<size_t>(h) * static_cast<size_t>(n_tok);
+      copy_to_kv(Y.kp + dst_row0 * 256u, pl.kp_off + src_row0 * 256u, static_cast<size_t>(n_tok) * 256u,
+                 "inject g4 kp");
+      copy_to_kv(Y.vp + dst_row0 * 256u, pl.vp_off + src_row0 * 256u, static_cast<size_t>(n_tok) * 256u,
+                 "inject g4 vp");
+      copy_to_kv(Y.kps + dst_row0 * 8u, pl.kps_off + src_row0 * 8u * sizeof(uint16_t),
+                 static_cast<size_t>(n_tok) * 8u * sizeof(uint16_t), "inject g4 kps");
+      copy_to_kv(Y.vps + dst_row0 * 8u, pl.vps_off + src_row0 * 8u * sizeof(uint16_t),
+                 static_cast<size_t>(n_tok) * 8u * sizeof(uint16_t), "inject g4 vps");
+      if (n_sink > 0u) {
+        const size_t sdst = (static_cast<size_t>(h) * G4_ROTG4_SINK_CAP + static_cast<size_t>(pos0)) * 512u;
+        const size_t ssrc_bytes = static_cast<size_t>(h) * n_sink * 512u * sizeof(uint16_t);
+        copy_to_kv(Y.ksink + sdst, pl.ksink_off + ssrc_bytes, n_sink * 512u * sizeof(uint16_t), "inject g4 ksink");
+        copy_to_kv(Y.vsink + sdst, pl.vsink_off + ssrc_bytes, n_sink * 512u * sizeof(uint16_t), "inject g4 vsink");
+      }
+      const size_t rhead_dst = static_cast<size_t>(h) * G4_ROTG4_RING_CAP;
+      const size_t rhead_src = static_cast<size_t>(h) * n_ring;
+      copy_to_kv(Y.kring + (rhead_dst + gl_ring_slot0) * 512u,
+                 pl.kring_off + rhead_src * 512u * sizeof(uint16_t),
+                 gl_ring_first * 512u * sizeof(uint16_t), "inject g4 kring span0");
+      copy_to_kv(Y.vring + (rhead_dst + gl_ring_slot0) * 512u,
+                 pl.vring_off + rhead_src * 512u * sizeof(uint16_t),
+                 gl_ring_first * 512u * sizeof(uint16_t), "inject g4 vring span0");
+      if (gl_ring_second > 0u) {
+        copy_to_kv(Y.kring + rhead_dst * 512u,
+                   pl.kring_off + (rhead_src + gl_ring_first) * 512u * sizeof(uint16_t),
+                   gl_ring_second * 512u * sizeof(uint16_t), "inject g4 kring span1");
+        copy_to_kv(Y.vring + rhead_dst * 512u,
+                   pl.vring_off + (rhead_src + gl_ring_first) * 512u * sizeof(uint16_t),
+                   gl_ring_second * 512u * sizeof(uint16_t), "inject g4 vring span1");
+      }
+    }
+  }
+
+  if (!layout.sl_spans.empty()) {
+    const size_t n_swa_keep = layout.n_swa_keep;
+    const size_t sw_slot0 = static_cast<size_t>((pos0 + layout.swa_t0) & (G4_SW_RING - 1));
+    const size_t sw_first = std::min(n_swa_keep, static_cast<size_t>(G4_SW_RING) - sw_slot0);
+    const size_t sw_second = n_swa_keep - sw_first;
+    for (const G4HydratedSwaSpan& sl : layout.sl_spans) {
+      G4Layer& Y = L_[static_cast<size_t>(sl.lid)];
+      for (int h = 0; h < G4_SL_KVH; ++h) {
+        const size_t dhead = static_cast<size_t>(h) * G4_SW_RING;
+        const size_t shead = static_cast<size_t>(h) * n_swa_keep;
+        copy_to_kv(Y.kc + (dhead + sw_slot0) * 256u, sl.kbf_off + shead * 256u * sizeof(uint16_t),
+                   sw_first * 256u * sizeof(uint16_t), "inject g4 swa kc span0");
+        copy_to_kv(Y.vc + (dhead + sw_slot0) * 256u, sl.vbf_off + shead * 256u * sizeof(uint16_t),
+                   sw_first * 256u * sizeof(uint16_t), "inject g4 swa vc span0");
+        if (sw_second > 0u) {
+          copy_to_kv(Y.kc + dhead * 256u, sl.kbf_off + (shead + sw_first) * 256u * sizeof(uint16_t),
+                     sw_second * 256u * sizeof(uint16_t), "inject g4 swa kc span1");
+          copy_to_kv(Y.vc + dhead * 256u, sl.vbf_off + (shead + sw_first) * 256u * sizeof(uint16_t),
+                     sw_second * 256u * sizeof(uint16_t), "inject g4 swa vc span1");
+        }
+      }
+    }
+  }
+
+  if (mat_is_pinned && ev_mk_stage_done_) {
+    check_state_cuda(cudaEventRecord(ev_mk_stage_done_, st_), "inject g4 direct stage event");
+    mk_stage_busy_ = true;
+  }
+
+  // Empty-SWA hygiene (spec/MKKV-v2.md §7): zero uncovered SWA slots via batched contiguous memsets.
+  const int new_skip_lo = layout.any_uncovered_swa ? static_cast<int>(pos0) : 0;
+  const int new_skip_hi = layout.any_uncovered_swa ? static_cast<int>(pos0 + n_tok) : 0;
+  if (layout.any_uncovered_swa) {
+    const size_t clear_n = static_cast<size_t>(std::min<int64_t>(n_tok, G4_SW_RING));
+    const size_t c_slot0 = static_cast<size_t>(pos0 & (G4_SW_RING - 1));
+    const size_t c_first = std::min(clear_n, static_cast<size_t>(G4_SW_RING) - c_slot0);
+    const size_t c_second = clear_n - c_first;
+    const size_t full_layer_bytes = static_cast<size_t>(G4_SL_KVH) * G4_SW_RING * 256u * sizeof(uint16_t);
+    for (int l = 0; l < nlayers_; ++l) {
+      if (L_[static_cast<size_t>(l)].global) continue;
+      G4Layer& Y = L_[static_cast<size_t>(l)];
+      if (clear_n == static_cast<size_t>(G4_SW_RING)) {
+        check_state_cuda(cudaMemsetAsync(Y.kc, 0, full_layer_bytes, st_), "inject clear swa kc full");
+        check_state_cuda(cudaMemsetAsync(Y.vc, 0, full_layer_bytes, st_), "inject clear swa vc full");
+      } else {
+        for (int h = 0; h < G4_SL_KVH; ++h) {
+          const size_t dhead = static_cast<size_t>(h) * G4_SW_RING;
+          check_state_cuda(cudaMemsetAsync(Y.kc + (dhead + c_slot0) * 256u, 0,
+                                           c_first * 256u * sizeof(uint16_t), st_),
+                           "inject clear swa kc span0");
+          check_state_cuda(cudaMemsetAsync(Y.vc + (dhead + c_slot0) * 256u, 0,
+                                           c_first * 256u * sizeof(uint16_t), st_),
+                           "inject clear swa vc span0");
+          if (c_second > 0u) {
+            check_state_cuda(cudaMemsetAsync(Y.kc + dhead * 256u, 0,
+                                             c_second * 256u * sizeof(uint16_t), st_),
+                             "inject clear swa kc span1");
+            check_state_cuda(cudaMemsetAsync(Y.vc + dhead * 256u, 0,
+                                             c_second * 256u * sizeof(uint16_t), st_),
+                             "inject clear swa vc span1");
+          }
+        }
+      }
+    }
+  }
+
+  // Update persistent device d_swa_skip_ asynchronously via cudaMemcpyAsync (NEVER drop_graphs()!).
+  if (new_skip_lo != swa_skip_lo_ || new_skip_hi != swa_skip_hi_ || swa_skip_dirty_) {
+    swa_skip_lo_ = new_skip_lo;
+    swa_skip_hi_ = new_skip_hi;
+    sync_swa_skip_device();
+  }
+
+  const int new_pos = static_cast<int>(pos0 + n_tok);
+  launch_set_int(d_pos_, new_pos, st_);
+  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::inject_mongrel_kv finish");
+  check_state_cuda(cudaGetLastError(), "EngineGemma4::inject_mongrel_kv status");
+  mk_stage_busy_ = false;
+
+  // Commit host state & GPU hydrated cache entry ONLY after stream-scoped sync succeeds.
+  if (cached_dev != nullptr && cache_key_to_insert != nullptr) {
+    G4HydratedEntry entry = layout;
+    entry.key = *cache_key_to_insert;
+    entry.dev_buf = cached_dev;
+    const auto old_it = mk_gpu_index_.find(entry.key);
+    if (old_it != mk_gpu_index_.end()) {
+      if (old_it->second->dev_buf) (void)cudaFree(old_it->second->dev_buf);
+      mk_gpu_cache_bytes_ -= old_it->second->dev_bytes;
+      mk_gpu_lru_.erase(old_it->second);
+      mk_gpu_index_.erase(old_it);
+    }
+    mk_gpu_lru_.push_front(std::move(entry));
+    mk_gpu_index_[*cache_key_to_insert] = mk_gpu_lru_.begin();
+    mk_gpu_cache_bytes_ += layout.dev_bytes;
+    cached_dev = nullptr;  // Ownership transferred to mk_gpu_lru_
+  }
+
+  pos_ = new_pos;
+  guard.committed = true;
+  if (out_n_tokens) *out_n_tokens = static_cast<int32_t>(n_tok);
+  if (out_swa_sparse) *out_swa_sparse = layout.any_uncovered_swa ? 1 : 0;
+}
+
+void EngineGemma4::inject_mongrel_kv_wire(const uint8_t* wire_bytes, size_t wire_len, int64_t pos_offset,
+                                          int64_t captured_token_origin, int32_t* out_n_tokens,
+                                          int32_t* out_swa_sparse) {
+  if (!wire_bytes || wire_len == 0u || wire_len > yskn::core::kMongrelKvMaxPageBytes) {
+    throw std::runtime_error("mongrelkv: wire buffer empty or exceeds 256 MiB ceiling");
+  }
+  if (pos_offset < 0 || pos_offset > static_cast<int64_t>(UINT32_MAX) || captured_token_origin < 0 ||
+      captured_token_origin > static_cast<int64_t>(UINT32_MAX)) {
+    throw std::runtime_error("mongrelkv: pos_offset or captured_token_origin out of range");
+  }
+
+  G4HydratedKey key{};
+  key.wire_len = wire_len;
+  key.pos_offset = pos_offset;
+  key.captured_token_origin = captured_token_origin;
+  const bool cache_enabled = (mk_gpu_cache_max_bytes_ > 0u && mk_gpu_cache_max_entries_ > 0u);
+  if (cache_enabled) {
+    yskn::core::mongrelkv_sha256(wire_bytes, wire_len, key.wire_sha256.data());
+    key.wire_crc32 = yskn::core::mongrelkv_crc32(wire_bytes, wire_len);
+    const auto it = mk_gpu_index_.find(key);
+    if (it != mk_gpu_index_.end()) {
+      mk_gpu_lru_.splice(mk_gpu_lru_.begin(), mk_gpu_lru_, it->second);
+      ++mk_gpu_cache_hits_;
+      G4HydratedEntry& cached = *it->second;
+      commit_g4_hydrated(cached.dev_buf, /*src_is_device=*/true, /*src_is_pinned_slab=*/false, cached, pos_offset,
+                         nullptr, out_n_tokens, out_swa_sparse);
+      return;
+    }
+    ++mk_gpu_cache_misses_;
+  }
+
+  yskn::core::StagedMongrelKv staged;
+  std::string err;
+  if (!yskn::core::mongrelkv_stage_wire_for_inject(wire_bytes, wire_len, pos_offset, captured_token_origin, staged,
+                                                   err)) {
+    throw std::runtime_error(err);
+  }
+  inject_mongrel_kv_impl(staged, cache_enabled ? &key : nullptr, out_n_tokens, out_swa_sparse);
 }
 
 void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
                                      int32_t* out_n_tokens, int32_t* out_swa_sparse) {
+  inject_mongrel_kv_impl(staged, nullptr, out_n_tokens, out_swa_sparse);
+}
+
+void EngineGemma4::inject_mongrel_kv_impl(const yskn::core::StagedMongrelKv& staged, const G4HydratedKey* cache_key,
+                                          int32_t* out_n_tokens, int32_t* out_swa_sparse) {
   if (staged.format != MK_FORMAT_MKKV) {
     throw std::runtime_error("mongrelkv: EngineGemma4 supports MKKV v1/v2 pages only");
   }
@@ -1938,7 +2353,7 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
 
   // Phase 1: Validate geometry, full global coverage, all-or-nothing SWA coverage,
   // precompute FP64 proportional RoPE table (if delta_pos != 0), and pack native 4-bit RotG4 + sink/ring BF16
-  // in parallel directly from const staged view (ZERO 256 MiB deep copy, ZERO Pass-3 finiteness rescan).
+  // directly into a single contiguous pinned staging slab (ZERO per-layer pageable heap storms).
   std::vector<bool> model_layer_is_global(static_cast<size_t>(nlayers_), false);
   for (int l = 0; l < nlayers_; ++l) {
     model_layer_is_global[static_cast<size_t>(l)] = L_[static_cast<size_t>(l)].global;
@@ -1970,7 +2385,6 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
   const bool use_raw = page.has_raw_wire && (page.raw_wire_base() != nullptr);
   const uint8_t* const wire_base = use_raw ? page.raw_wire_base() : nullptr;
 
-  // Exact sink [pos0, min(pos0+n_tok, G4_ROTG4_SINK)) and ring [max(pos0, pos0+n_tok-G4_ROTG4_RING_CAP), pos0+n_tok) spans.
   const int64_t sink_hi = std::min<int64_t>(pos0 + n_tok, G4_ROTG4_SINK);
   const size_t n_sink = (pos0 < sink_hi) ? static_cast<size_t>(sink_hi - pos0) : 0u;
   const int64_t ring_start = std::max<int64_t>(pos0, pos0 + n_tok - G4_ROTG4_RING_CAP);
@@ -1979,22 +2393,15 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
   const int64_t swa_t0 = std::max<int64_t>(0, n_tok - G4_SW_RING);
   const size_t n_swa_keep = static_cast<size_t>(n_tok - swa_t0);
 
-  struct PackedGlobalLayer {
-    int lid = 0;
-    // Per head h in [0, G4_GL_KVH): contiguous [n_tok, 256] payload bytes, [n_tok, 8] uint16 scales
-    std::vector<uint8_t> kp, vp;
-    std::vector<uint16_t> kps, vps;
-    // Exact BF16 ONLY for sink [G4_GL_KVH, n_sink, 512] and recent ring [G4_GL_KVH, n_ring, 512] (in token order)
-    std::vector<uint16_t> ksink, vsink;
-    std::vector<uint16_t> kring, vring;
-  };
-  struct PackedSwaLayer {
-    int lid = 0;
-    // Contiguous [G4_SL_KVH, n_swa_keep, 256] in token order [swa_t0, n_tok)
-    std::vector<uint16_t> kbf, vbf;
-  };
-  std::vector<PackedGlobalLayer> packed_gl;
-  std::vector<PackedSwaLayer> packed_sl;
+  G4HydratedEntry layout{};
+  layout.n_tok = n_tok;
+  layout.any_uncovered_swa = any_uncovered_swa;
+  layout.n_sink = n_sink;
+  layout.ring_start = ring_start;
+  layout.n_ring = n_ring;
+  layout.swa_t0 = swa_t0;
+  layout.n_swa_keep = n_swa_keep;
+
   struct PackTile {
     bool is_global = false;
     size_t packed_idx = 0;
@@ -2005,49 +2412,73 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
   std::vector<PackTile> tiles;
   constexpr int64_t kTokenTile = 64;
 
+  size_t total_bytes = 0u;
+  auto alloc_slice = [&](size_t bytes) -> size_t {
+    total_bytes = (total_bytes + 15u) & ~size_t(15u);
+    const size_t off = total_bytes;
+    total_bytes += bytes;
+    return off;
+  };
+
   for (size_t li = 0; li < page.layers.size(); ++li) {
     const yskn::core::StagedMkkvLayer& lv = page.layers[li];
     const int lid = static_cast<int>(lv.layer_id);
     const bool is_gl = L_[static_cast<size_t>(lid)].global;
     if (!use_raw) {
-      const size_t exp_el =
-          static_cast<size_t>(n_tok) * static_cast<size_t>(is_gl ? G4_GL_KVH : G4_SL_KVH) * static_cast<size_t>(lv.head_dim);
+      const size_t exp_el = static_cast<size_t>(n_tok) * static_cast<size_t>(is_gl ? G4_GL_KVH : G4_SL_KVH) *
+                            static_cast<size_t>(lv.head_dim);
       if (lv.k_f32.size() != exp_el || lv.v_f32.size() != exp_el) {
         throw std::runtime_error("mongrelkv: MKKV layer FP32 element count mismatch");
       }
     }
     if (is_gl) {
-      const size_t pidx = packed_gl.size();
-      PackedGlobalLayer pl;
-      pl.lid = lid;
-      pl.kp.resize(static_cast<size_t>(G4_GL_KVH) * static_cast<size_t>(n_tok) * 256u);
-      pl.vp.resize(pl.kp.size());
-      pl.kps.resize(static_cast<size_t>(G4_GL_KVH) * static_cast<size_t>(n_tok) * 8u);
-      pl.vps.resize(pl.kps.size());
+      const size_t pidx = layout.gl_spans.size();
+      G4HydratedGlobalSpan sp{};
+      sp.lid = lid;
+      const size_t pay_b = static_cast<size_t>(G4_GL_KVH) * static_cast<size_t>(n_tok) * 256u;
+      const size_t scl_b = static_cast<size_t>(G4_GL_KVH) * static_cast<size_t>(n_tok) * 8u * sizeof(uint16_t);
+      const size_t sink_b = static_cast<size_t>(G4_GL_KVH) * n_sink * 512u * sizeof(uint16_t);
+      const size_t ring_b = static_cast<size_t>(G4_GL_KVH) * n_ring * 512u * sizeof(uint16_t);
+      sp.kp_off = alloc_slice(pay_b);
+      sp.vp_off = alloc_slice(pay_b);
+      sp.kps_off = alloc_slice(scl_b);
+      sp.vps_off = alloc_slice(scl_b);
       if (n_sink > 0u) {
-        pl.ksink.resize(static_cast<size_t>(G4_GL_KVH) * n_sink * 512u);
-        pl.vsink.resize(pl.ksink.size());
+        sp.ksink_off = alloc_slice(sink_b);
+        sp.vsink_off = alloc_slice(sink_b);
       }
-      pl.kring.resize(static_cast<size_t>(G4_GL_KVH) * n_ring * 512u);
-      pl.vring.resize(pl.kring.size());
-      packed_gl.push_back(std::move(pl));
+      sp.kring_off = alloc_slice(ring_b);
+      sp.vring_off = alloc_slice(ring_b);
+      layout.gl_spans.push_back(sp);
       for (int64_t t0 = 0; t0 < n_tok; t0 += kTokenTile) {
         tiles.push_back(PackTile{true, pidx, li, t0, std::min(n_tok, t0 + kTokenTile)});
       }
     } else {
-      const size_t pidx = packed_sl.size();
-      PackedSwaLayer sl;
-      sl.lid = lid;
-      sl.kbf.resize(static_cast<size_t>(G4_SL_KVH) * n_swa_keep * 256u);
-      sl.vbf.resize(sl.kbf.size());
-      packed_sl.push_back(std::move(sl));
+      const size_t pidx = layout.sl_spans.size();
+      G4HydratedSwaSpan sp{};
+      sp.lid = lid;
+      const size_t bf_b = static_cast<size_t>(G4_SL_KVH) * n_swa_keep * 256u * sizeof(uint16_t);
+      sp.kbf_off = alloc_slice(bf_b);
+      sp.vbf_off = alloc_slice(bf_b);
+      layout.sl_spans.push_back(sp);
       for (int64_t t0 = 0; t0 < n_tok; t0 += kTokenTile) {
         tiles.push_back(PackTile{false, pidx, li, t0, std::min(n_tok, t0 + kTokenTile)});
       }
     }
   }
+  total_bytes = (total_bytes + 15u) & ~size_t(15u);
+  layout.dev_bytes = total_bytes;
 
-  // Parallel CPU packing across (layer, token_tile) with exception-safe JoinAll workers.
+  // Acquire reusable pinned staging slab (or bounded overflow host vector streamed via pinned chunks).
+  std::vector<uint8_t> overflow_stage;
+  uint8_t* stage_base = ensure_mk_stage(total_bytes);
+  const bool stage_is_pinned = (stage_base != nullptr);
+  if (!stage_is_pinned) {
+    overflow_stage.resize(total_bytes);
+    stage_base = overflow_stage.data();
+  }
+
+  // Parallel CPU packing across (layer, token_tile) directly into stage_base with exception-safe JoinAll workers.
   {
     struct JoinAll {
       std::vector<std::thread> threads;
@@ -2072,7 +2503,16 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
     auto run_tile = [&](const PackTile& tile, std::string& lerr) -> bool {
       const yskn::core::StagedMkkvLayer& lv = page.layers[tile.src_layer_idx];
       if (tile.is_global) {
-        PackedGlobalLayer& pl = packed_gl[tile.packed_idx];
+        const G4HydratedGlobalSpan& pl = layout.gl_spans[tile.packed_idx];
+        uint8_t* const kp_base = stage_base + pl.kp_off;
+        uint8_t* const vp_base = stage_base + pl.vp_off;
+        uint16_t* const kps_base = reinterpret_cast<uint16_t*>(stage_base + pl.kps_off);
+        uint16_t* const vps_base = reinterpret_cast<uint16_t*>(stage_base + pl.vps_off);
+        uint16_t* const ksink_base = (n_sink > 0u) ? reinterpret_cast<uint16_t*>(stage_base + pl.ksink_off) : nullptr;
+        uint16_t* const vsink_base = (n_sink > 0u) ? reinterpret_cast<uint16_t*>(stage_base + pl.vsink_off) : nullptr;
+        uint16_t* const kring_base = reinterpret_cast<uint16_t*>(stage_base + pl.kring_off);
+        uint16_t* const vring_base = reinterpret_cast<uint16_t*>(stage_base + pl.vring_off);
+
         float k_buf[512];
         float v_buf[512];
         for (int64_t t = tile.t_begin; t < tile.t_end; ++t) {
@@ -2082,12 +2522,12 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
             const size_t row_idx = static_cast<size_t>(t) * G4_GL_KVH + static_cast<size_t>(h);
             const size_t ht = static_cast<size_t>(h) * static_cast<size_t>(n_tok) + static_cast<size_t>(t);
             uint16_t* const dst_kbf =
-                need_ring ? (pl.kring.data() + (static_cast<size_t>(h) * n_ring + static_cast<size_t>(t - ring_t0)) * 512u)
-                          : (need_sink ? (pl.ksink.data() + (static_cast<size_t>(h) * n_sink + static_cast<size_t>(t)) * 512u)
+                need_ring ? (kring_base + (static_cast<size_t>(h) * n_ring + static_cast<size_t>(t - ring_t0)) * 512u)
+                          : (need_sink ? (ksink_base + (static_cast<size_t>(h) * n_sink + static_cast<size_t>(t)) * 512u)
                                        : nullptr);
             uint16_t* const dst_vbf =
-                need_ring ? (pl.vring.data() + (static_cast<size_t>(h) * n_ring + static_cast<size_t>(t - ring_t0)) * 512u)
-                          : (need_sink ? (pl.vsink.data() + (static_cast<size_t>(h) * n_sink + static_cast<size_t>(t)) * 512u)
+                need_ring ? (vring_base + (static_cast<size_t>(h) * n_ring + static_cast<size_t>(t - ring_t0)) * 512u)
+                          : (need_sink ? (vsink_base + (static_cast<size_t>(h) * n_sink + static_cast<size_t>(t)) * 512u)
                                        : nullptr);
 
             if (use_raw) {
@@ -2124,26 +2564,27 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
             }
 
             if (!yskn::core::mongrelkv_pack_gemma4_rotg4_512_inplace(
-                    k_buf, pl.kp.data() + ht * 256u, pl.kps.data() + ht * 8u, dst_kbf, /*already_finite=*/true, lerr) ||
+                    k_buf, kp_base + ht * 256u, kps_base + ht * 8u, dst_kbf, /*already_finite=*/true, lerr) ||
                 !yskn::core::mongrelkv_pack_gemma4_rotg4_512_inplace(
-                    v_buf, pl.vp.data() + ht * 256u, pl.vps.data() + ht * 8u, dst_vbf, /*already_finite=*/true, lerr)) {
+                    v_buf, vp_base + ht * 256u, vps_base + ht * 8u, dst_vbf, /*already_finite=*/true, lerr)) {
               return false;
             }
 
             if (need_sink && need_ring) {
               const size_t soff = (static_cast<size_t>(h) * n_sink + static_cast<size_t>(t)) * 512u;
-              std::memcpy(pl.ksink.data() + soff, dst_kbf, 512u * sizeof(uint16_t));
-              std::memcpy(pl.vsink.data() + soff, dst_vbf, 512u * sizeof(uint16_t));
+              std::memcpy(ksink_base + soff, dst_kbf, 512u * sizeof(uint16_t));
+              std::memcpy(vsink_base + soff, dst_vbf, 512u * sizeof(uint16_t));
             }
           }
         }
       } else {
-        PackedSwaLayer& sl = packed_sl[tile.packed_idx];
+        const G4HydratedSwaSpan& sl = layout.sl_spans[tile.packed_idx];
+        uint16_t* const kbf_base = reinterpret_cast<uint16_t*>(stage_base + sl.kbf_off);
+        uint16_t* const vbf_base = reinterpret_cast<uint16_t*>(stage_base + sl.vbf_off);
         float tmp_k[256];
         float tmp_v[256];
         for (int64_t t = tile.t_begin; t < tile.t_end; ++t) {
           if (t < swa_t0) {
-            // Preserve fail-closed finiteness/canonicality checks even on pre-window tokens when not pre-validated.
             if (use_raw && !page.wire_validated_finite) {
               for (int h = 0; h < G4_SL_KVH; ++h) {
                 const size_t row_idx = static_cast<size_t>(t) * G4_SL_KVH + static_cast<size_t>(h);
@@ -2170,22 +2611,23 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
             const size_t dst_off = (static_cast<size_t>(h) * n_swa_keep + krel) * 256u;
             if (use_raw) {
               if (lv.quant == MK_MKKV_QUANT_BF16) {
-                // Direct BF16 staging with zero FP32 expansion.
-                if (!yskn::core::mongrelkv_copy_mkkv_bf16_row(wire_base, lv, false, row_idx, sl.kbf.data() + dst_off, lerr) ||
-                    !yskn::core::mongrelkv_copy_mkkv_bf16_row(wire_base, lv, true, row_idx, sl.vbf.data() + dst_off, lerr)) {
+                if (!yskn::core::mongrelkv_copy_mkkv_bf16_row(wire_base, lv, false, row_idx, kbf_base + dst_off, lerr) ||
+                    !yskn::core::mongrelkv_copy_mkkv_bf16_row(wire_base, lv, true, row_idx, vbf_base + dst_off, lerr)) {
                   return false;
                 }
               } else {
                 if (!yskn::core::mongrelkv_dequant_mkkv_row_f32(wire_base, lv, false, row_idx, tmp_k, lerr) ||
                     !yskn::core::mongrelkv_dequant_mkkv_row_f32(wire_base, lv, true, row_idx, tmp_v, lerr) ||
-                    !yskn::core::mongrelkv_pack_qwen4_bf16_256(tmp_k, sl.kbf.data() + dst_off, lerr) ||
-                    !yskn::core::mongrelkv_pack_qwen4_bf16_256(tmp_v, sl.vbf.data() + dst_off, lerr)) {
+                    !yskn::core::mongrelkv_pack_qwen4_bf16_256(tmp_k, kbf_base + dst_off, lerr) ||
+                    !yskn::core::mongrelkv_pack_qwen4_bf16_256(tmp_v, vbf_base + dst_off, lerr)) {
                   return false;
                 }
               }
             } else {
-              if (!yskn::core::mongrelkv_pack_qwen4_bf16_256(lv.k_f32.data() + row_idx * 256u, sl.kbf.data() + dst_off, lerr) ||
-                  !yskn::core::mongrelkv_pack_qwen4_bf16_256(lv.v_f32.data() + row_idx * 256u, sl.vbf.data() + dst_off, lerr)) {
+              if (!yskn::core::mongrelkv_pack_qwen4_bf16_256(lv.k_f32.data() + row_idx * 256u, kbf_base + dst_off,
+                                                             lerr) ||
+                  !yskn::core::mongrelkv_pack_qwen4_bf16_256(lv.v_f32.data() + row_idx * 256u, vbf_base + dst_off,
+                                                             lerr)) {
                 return false;
               }
             }
@@ -2231,150 +2673,9 @@ void EngineGemma4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged,
     if (failed.load(std::memory_order_acquire)) throw std::runtime_error(first_err);
   }
 
-  // Phase 2: Atomic GPU commit (reset speculative drafter/snapshots, batched contiguous H2D uploads, batched SWA clear).
-  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::inject_mongrel_kv sync");
-  snap_drop();
-  live_drop();
-  last_M_ = 0;
-  wk_set_ = false;
-  ++sh_epoch_;
-  if (bdr_.on) {
-    for (int i = 0; i < 5; ++i) {
-      check_state_cuda(cudaMemsetAsync(bdr_.rk[i], 0, (size_t)16 * 2048 * 256 * 2, st_), "inject clear bdr rk");
-      check_state_cuda(cudaMemsetAsync(bdr_.rv[i], 0, (size_t)16 * 2048 * 256 * 2, st_), "inject clear bdr rv");
-    }
-  }
-
-  const size_t gl_ring_slot0 = static_cast<size_t>(ring_start % G4_ROTG4_RING_CAP);
-  const size_t gl_ring_first = std::min(n_ring, static_cast<size_t>(G4_ROTG4_RING_CAP) - gl_ring_slot0);
-  const size_t gl_ring_second = n_ring - gl_ring_first;
-
-  for (const PackedGlobalLayer& pl : packed_gl) {
-    G4Layer& Y = L_[static_cast<size_t>(pl.lid)];
-    for (int h = 0; h < G4_GL_KVH; ++h) {
-      const size_t dst_row0 = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_) + static_cast<size_t>(pos0);
-      const size_t src_row0 = static_cast<size_t>(h) * static_cast<size_t>(n_tok);
-      check_state_cuda(cudaMemcpyAsync(Y.kp + dst_row0 * 256u, pl.kp.data() + src_row0 * 256u,
-                                       static_cast<size_t>(n_tok) * 256u, cudaMemcpyHostToDevice, st_),
-                       "inject g4 kp");
-      check_state_cuda(cudaMemcpyAsync(Y.vp + dst_row0 * 256u, pl.vp.data() + src_row0 * 256u,
-                                       static_cast<size_t>(n_tok) * 256u, cudaMemcpyHostToDevice, st_),
-                       "inject g4 vp");
-      check_state_cuda(cudaMemcpyAsync(Y.kps + dst_row0 * 8u, pl.kps.data() + src_row0 * 8u,
-                                       static_cast<size_t>(n_tok) * 8u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                       "inject g4 kps");
-      check_state_cuda(cudaMemcpyAsync(Y.vps + dst_row0 * 8u, pl.vps.data() + src_row0 * 8u,
-                                       static_cast<size_t>(n_tok) * 8u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                       "inject g4 vps");
-      // Exact BF16 sink sidecar for positions < G4_ROTG4_SINK (16): 1 contiguous H2D per head.
-      if (n_sink > 0u) {
-        const size_t sdst = (static_cast<size_t>(h) * G4_ROTG4_SINK_CAP + static_cast<size_t>(pos0)) * 512u;
-        const size_t ssrc = static_cast<size_t>(h) * n_sink * 512u;
-        check_state_cuda(cudaMemcpyAsync(Y.ksink + sdst, pl.ksink.data() + ssrc,
-                                         n_sink * 512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                         "inject g4 ksink");
-        check_state_cuda(cudaMemcpyAsync(Y.vsink + sdst, pl.vsink.data() + ssrc,
-                                         n_sink * 512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                         "inject g4 vsink");
-      }
-      // Exact BF16 recent-window ring: batched into 1 (no wrap) or 2 (wrapped) contiguous H2D spans per head.
-      const size_t rhead_dst = static_cast<size_t>(h) * G4_ROTG4_RING_CAP;
-      const size_t rhead_src = static_cast<size_t>(h) * n_ring;
-      check_state_cuda(cudaMemcpyAsync(Y.kring + (rhead_dst + gl_ring_slot0) * 512u,
-                                       pl.kring.data() + rhead_src * 512u,
-                                       gl_ring_first * 512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                       "inject g4 kring span0");
-      check_state_cuda(cudaMemcpyAsync(Y.vring + (rhead_dst + gl_ring_slot0) * 512u,
-                                       pl.vring.data() + rhead_src * 512u,
-                                       gl_ring_first * 512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                       "inject g4 vring span0");
-      if (gl_ring_second > 0u) {
-        check_state_cuda(cudaMemcpyAsync(Y.kring + rhead_dst * 512u,
-                                         pl.kring.data() + (rhead_src + gl_ring_first) * 512u,
-                                         gl_ring_second * 512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                         "inject g4 kring span1");
-        check_state_cuda(cudaMemcpyAsync(Y.vring + rhead_dst * 512u,
-                                         pl.vring.data() + (rhead_src + gl_ring_first) * 512u,
-                                         gl_ring_second * 512u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                         "inject g4 vring span1");
-      }
-    }
-  }
-
-  if (!packed_sl.empty()) {
-    const size_t sw_slot0 = static_cast<size_t>((pos0 + swa_t0) & (G4_SW_RING - 1));
-    const size_t sw_first = std::min(n_swa_keep, static_cast<size_t>(G4_SW_RING) - sw_slot0);
-    const size_t sw_second = n_swa_keep - sw_first;
-    for (const PackedSwaLayer& sl : packed_sl) {
-      G4Layer& Y = L_[static_cast<size_t>(sl.lid)];
-      for (int h = 0; h < G4_SL_KVH; ++h) {
-        const size_t dhead = static_cast<size_t>(h) * G4_SW_RING;
-        const size_t shead = static_cast<size_t>(h) * n_swa_keep;
-        check_state_cuda(cudaMemcpyAsync(Y.kc + (dhead + sw_slot0) * 256u, sl.kbf.data() + shead * 256u,
-                                         sw_first * 256u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                         "inject g4 swa kc span0");
-        check_state_cuda(cudaMemcpyAsync(Y.vc + (dhead + sw_slot0) * 256u, sl.vbf.data() + shead * 256u,
-                                         sw_first * 256u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                         "inject g4 swa vc span0");
-        if (sw_second > 0u) {
-          check_state_cuda(cudaMemcpyAsync(Y.kc + dhead * 256u, sl.kbf.data() + (shead + sw_first) * 256u,
-                                           sw_second * 256u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                           "inject g4 swa kc span1");
-          check_state_cuda(cudaMemcpyAsync(Y.vc + dhead * 256u, sl.vbf.data() + (shead + sw_first) * 256u,
-                                           sw_second * 256u * sizeof(uint16_t), cudaMemcpyHostToDevice, st_),
-                           "inject g4 swa vc span1");
-        }
-      }
-    }
-  }
-
-  // Empty-SWA hygiene (spec/MKKV-v2.md §7): zero uncovered SWA slots via batched contiguous memsets.
-  const int new_skip_lo = any_uncovered_swa ? static_cast<int>(pos0) : 0;
-  const int new_skip_hi = any_uncovered_swa ? static_cast<int>(pos0 + n_tok) : 0;
-  if (any_uncovered_swa) {
-    const size_t clear_n = static_cast<size_t>(std::min<int64_t>(n_tok, G4_SW_RING));
-    const size_t c_slot0 = static_cast<size_t>(pos0 & (G4_SW_RING - 1));
-    const size_t c_first = std::min(clear_n, static_cast<size_t>(G4_SW_RING) - c_slot0);
-    const size_t c_second = clear_n - c_first;
-    const size_t full_layer_bytes = static_cast<size_t>(G4_SL_KVH) * G4_SW_RING * 256u * sizeof(uint16_t);
-    for (int l = 0; l < nlayers_; ++l) {
-      if (L_[static_cast<size_t>(l)].global) continue;
-      G4Layer& Y = L_[static_cast<size_t>(l)];
-      if (clear_n == static_cast<size_t>(G4_SW_RING)) {
-        check_state_cuda(cudaMemsetAsync(Y.kc, 0, full_layer_bytes, st_), "inject clear swa kc full");
-        check_state_cuda(cudaMemsetAsync(Y.vc, 0, full_layer_bytes, st_), "inject clear swa vc full");
-      } else {
-        for (int h = 0; h < G4_SL_KVH; ++h) {
-          const size_t dhead = static_cast<size_t>(h) * G4_SW_RING;
-          check_state_cuda(cudaMemsetAsync(Y.kc + (dhead + c_slot0) * 256u, 0,
-                                           c_first * 256u * sizeof(uint16_t), st_),
-                           "inject clear swa kc span0");
-          check_state_cuda(cudaMemsetAsync(Y.vc + (dhead + c_slot0) * 256u, 0,
-                                           c_first * 256u * sizeof(uint16_t), st_),
-                           "inject clear swa vc span0");
-          if (c_second > 0u) {
-            check_state_cuda(cudaMemsetAsync(Y.kc + dhead * 256u, 0,
-                                             c_second * 256u * sizeof(uint16_t), st_),
-                             "inject clear swa kc span1");
-            check_state_cuda(cudaMemsetAsync(Y.vc + dhead * 256u, 0,
-                                             c_second * 256u * sizeof(uint16_t), st_),
-                             "inject clear swa vc span1");
-          }
-        }
-      }
-    }
-  }
-  if (new_skip_lo != swa_skip_lo_ || new_skip_hi != swa_skip_hi_) {
-    swa_skip_lo_ = new_skip_lo;
-    swa_skip_hi_ = new_skip_hi;
-    drop_graphs();
-  }
-
-  pos_ = static_cast<int>(pos0 + n_tok);
-  launch_set_int(d_pos_, pos_, st_);
-  check_state_cuda(cudaStreamSynchronize(st_), "EngineGemma4::inject_mongrel_kv finish");
-  if (out_n_tokens) *out_n_tokens = static_cast<int32_t>(n_tok);
-  if (out_swa_sparse) *out_swa_sparse = any_uncovered_swa ? 1 : 0;
+  // Phase 2: Transactional atomic GPU commit with F2 rollback guard, pinned/cached transfer, and persistent d_swa_skip_.
+  commit_g4_hydrated(stage_base, /*src_is_device=*/false, stage_is_pinned, layout, pos0, cache_key, out_n_tokens,
+                     out_swa_sparse);
 }
 
 }  // namespace yskn

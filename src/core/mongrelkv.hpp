@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,6 +18,21 @@ namespace yskn::core {
 constexpr size_t kMongrelKvMaxPageBytes = 256u * 1024u * 1024u;
 constexpr size_t kMongrelKvMaxInlineBytes = 32u * 1024u * 1024u;
 constexpr size_t kMongrelKvMaxManifestBytes = 4u * 1024u * 1024u;
+
+struct MongrelKvHostCache;
+
+struct MongrelKvCacheStats {
+  uint64_t digest_hits = 0;
+  uint64_t digest_misses = 0;
+  uint64_t immutable_hits = 0;
+  uint64_t immutable_misses = 0;
+  uint64_t hmac_loads = 0;
+  uint64_t base_fp_loads = 0;
+  size_t digest_entries = 0;
+  size_t digest_bytes = 0;
+  size_t immutable_entries = 0;
+  size_t immutable_bytes = 0;
+};
 
 struct MongrelKvConfig {
   std::vector<std::string> allowed_dirs;
@@ -30,9 +46,18 @@ struct MongrelKvConfig {
   bool require_base_fingerprint = false;
   bool allow_inline = false;
   size_t max_inline_bytes = kMongrelKvMaxInlineBytes;
+  bool immutable_page_cache = false;
+  size_t digest_cache_max_entries = 256u;
+  size_t digest_cache_max_bytes = 64u * 1024u * 1024u;
+  size_t immutable_cache_max_entries = 128u;
+  size_t immutable_cache_max_bytes = 64u * 1024u * 1024u;
+  mutable std::shared_ptr<MongrelKvHostCache> host_cache;
 
   bool enabled() const noexcept { return !allowed_dirs.empty() || allow_inline; }
+  void invalidate_caches() const;
 };
+
+bool mongrelkv_host_cache_stats(const MongrelKvConfig& cfg, MongrelKvCacheStats& out) noexcept;
 
 struct MongrelKvBaseFingerprint {
   std::string vo_basis_sha256;

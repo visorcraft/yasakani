@@ -1016,16 +1016,21 @@ class Engine:
         """Inject a validated MongrelKV MKKV plan at ``plan.pos_offset`` -> ``(n_tokens, swa_sparse)``."""
         if not self.supports_mongrel_kv:
             raise YasakaniError("mongrelkv: loaded engine library does not export yskn_inject_mongrel_kv")
-        raw = bytes(plan.raw_bytes)
-        buf = C.create_string_buffer(raw, len(raw))
+        raw = plan.raw_bytes
+        if isinstance(raw, memoryview):
+            if not raw.c_contiguous:
+                raw = raw.tobytes()
+        elif not isinstance(raw, (bytes, bytearray)):
+            raw = bytes(raw)
+        raw_arr = np.frombuffer(raw, dtype=np.uint8)
         n_tok = C.c_int32(0)
         swa_sparse = C.c_int32(0)
         with self._lock:
             self._need_open()
             rc = self._f["yskn_inject_mongrel_kv"](
                 self._e,
-                C.cast(buf, C.c_void_p),
-                C.c_size_t(len(raw)),
+                C.c_void_p(int(raw_arr.ctypes.data)) if raw_arr.size else C.c_void_p(0),
+                C.c_size_t(int(raw_arr.size)),
                 C.c_int64(int(plan.pos_offset)),
                 C.c_int64(int(plan.captured_token_origin)),
                 C.byref(n_tok),

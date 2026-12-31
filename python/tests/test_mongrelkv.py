@@ -147,12 +147,18 @@ class TestMongrelKvUnit(unittest.TestCase):
             "--mongrel-kv-hmac-key-file", "/tmp/hmac.key",
             "--mongrel-kv-base-fingerprint", "/tmp/bfp.json",
             "--mongrel-kv-allow-inline",
+            "--mongrel-kv-immutable-page-cache",
         ])
         cfg1 = mongrelkv.MongrelKvConfig.from_args(a1)
         self.assertEqual(cfg1.allowed_dirs, ("/tmp/d1", "/tmp/d2"))
         self.assertEqual(cfg1.hmac_key_file, "/tmp/hmac.key")
         self.assertEqual(cfg1.base_fingerprint_path, "/tmp/bfp.json")
         self.assertTrue(cfg1.allow_inline)
+        self.assertTrue(cfg1.immutable_page_cache)
+
+        a2 = p1.parse_args(["serve"])
+        cfg2 = mongrelkv.MongrelKvConfig.from_args(a2)
+        self.assertFalse(cfg2.immutable_page_cache)
 
     def test_conv_cache_salt_isolation_and_swa_sparse_refusal(self):
         eng = _FakeStateEngine()
@@ -1263,6 +1269,215 @@ class TestMongrelKvHttpEndpoints(unittest.TestCase):
             (_mk_scope8(2, 2, 1, list(range(65)), 64), "n_layers=65 scope_id=8"),
         ):
             assert_rejects(bad, label)
+
+    def test_wave2_caching_zero_mhsp_dequant_and_toctou_safety(self) -> None:
+        """Verify MHSP zero-FP32-dequant, single HMAC/FP load, TOCTOU-safe digest cache, opt-in immutable cache, and scope_id=8 mixed quant."""
+        import hashlib
+        import struct
+        from unittest import mock
+        import zlib
+        from mongrelkv import security as mk_sec
+
+        # 1. MHSP validation must NOT dequantize recurrent states or hybrid KV tensors to FP32!
+        cfg_conf = mongrelkv.MongrelKvConfig(allowed_dirs=(str(self.conf),))
+        def forbid_dequant(*_a, **_kw):
+            raise AssertionError("Eager FP32 MHSP dequantization must NOT run during validation")
+
+        mhsp_paths = [p.relative_to(self.conf).as_posix() for p in sorted((self.conf / "positive").glob("mhsp_*.mhsp"))]
+        self.assertTrue(mhsp_paths, "expected MHSP positive fixtures")
+        with (
+            mock.patch.object(mk_sec, "dequantize_recurrent_state", side_effect=forbid_dequant),
+            mock.patch.object(mk_sec, "decode_hybrid_kv_tensor", side_effect=forbid_dequant),
+        ):
+            for rel_p in mhsp_paths:
+                plan, salt = mongrelkv.validate_mongrel_kv_request(
+                    {"mongrel_kv": {"page_path": rel_p}},
+                    cfg_conf,
+                    arch="qwen4",
+                )
+                assert plan is not None
+                self.assertEqual(plan.fmt, "MHSP")
+                self.assertTrue(salt.startswith("mongrelkv:"))
+
+        # 2. Single HMAC & base_fingerprint file read per MongrelKvConfig + digest cache hit skipping HMAC/JSON
+        tmp_dir = Path(tempfile.mkdtemp(prefix="yskn_mk_w2_"))
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        vectors = json.loads((self.conf / "vectors.json").read_text(encoding="utf-8"))
+        bb = vectors["security"]["bound_bundle"]
+        hmac_file = tmp_dir / "w2_hmac.key"
+        hmac_file.write_text(bb["hmac_key_utf8"] + "\n", encoding="utf-8")
+        os.chmod(hmac_file, 0o600)
+        cfg_bound = mongrelkv.MongrelKvConfig(
+            allowed_dirs=(str(self.conf),),
+            hmac_key_file=str(hmac_file),
+            base_fingerprint_path=str(self.conf / bb["base_fingerprint_path"]),
+        )
+        bound_sys = "You are a concise, faithful assistant answering from memory."
+        req_bound = {
+            "mongrel_kv": {
+                "page_path": bb["page_path"],
+                "manifest_path": bb["manifest_path"],
+                "system_prompt_sha256": bb["expected_system_prompt_sha256"],
+                "runtime_oscar_rv_folded": bb["expected_is_oscar_rv_folded"],
+                "crc32": bb["expected_crc32_hex"],
+                "sha256": bb["expected_page_sha256"],
+            }
+        }
+        plan1, salt1 = mongrelkv.validate_mongrel_kv_request(
+            req_bound, cfg_bound, messages=[{"role": "system", "content": bound_sys}], arch="gemma4"
+        )
+        assert plan1 is not None
+        st1 = cfg_bound.cache_stats()
+        self.assertEqual(st1["hmac_loads"], 1)
+        self.assertEqual(st1["base_fp_loads"], 1)
+        self.assertEqual(st1["digest_misses"], 1)
+        self.assertEqual(st1["digest_hits"], 0)
+
+        with (
+            mock.patch.object(mk_sec, "verify_manifest_hmac", side_effect=AssertionError("HMAC should be skipped on digest hit")),
+            mock.patch.object(mk_sec, "parse_strict_json_object", side_effect=AssertionError("JSON parse should be skipped on digest hit")),
+        ):
+            plan2, salt2 = mongrelkv.validate_mongrel_kv_request(
+                req_bound, cfg_bound, messages=[{"role": "system", "content": bound_sys}], arch="gemma4"
+            )
+        assert plan2 is not None
+        self.assertEqual(salt1, salt2)
+        st2 = cfg_bound.cache_stats()
+        self.assertEqual(st2["hmac_loads"], 1)
+        self.assertEqual(st2["base_fp_loads"], 1)
+        self.assertEqual(st2["digest_hits"], 1)
+        # Tampered system prompt STILL fails closed on digest hit!
+        with self.assertRaises(RequestError):
+            mongrelkv.validate_mongrel_kv_request(
+                {"mongrel_kv": {"page_path": bb["page_path"], "manifest_path": bb["manifest_path"]}},
+                cfg_bound,
+                messages=[{"role": "system", "content": "tampered"}],
+                arch="gemma4",
+            )
+
+        # 3. Same-mtime, same-size in-place tamper MUST MISS default digest cache and FAIL CLOSED!
+        d_mut = tmp_dir / "mutable_dir"
+        d_mut.mkdir()
+        src_bytes = (self.conf / "positive" / "mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
+        p_mut = d_mut / "live.mkkv"
+        p_mut.write_bytes(src_bytes)
+        mf_mut = d_mut / "live.manifest.json"
+        mf_obj = {
+            "memory_id": 1, "revision_id": 1, "parent_id": None, "lineage_id": 1,
+            "principal_scope": [1, 1], "policy_generation": 1, "transaction_generation": 1,
+            "valid_from_ts": 1, "valid_to_ts": 0, "content_hash": "", "source_byte_ranges": [[0, 1]],
+            "tokenizer_fingerprint": "tok", "token_ids": [1], "byte_token_map": [[0, 0]],
+            "embedder_fingerprint": "none", "representation_kind": "mongrel_kv",
+            "model_fingerprint": "mod", "adapter_fingerprint": None,
+            "layer_set": [5, 11, 17, 23], "shape": [4, 4, 2],
+            "dtype": "mixed_v2", "quantization": "mixed_v2",
+            "position_contract": "rope_delta", "payload_reference": "live.mkkv", "checksum": "",
+            "enable_thinking": False,
+        }
+        mf_mut.write_text(json.dumps(mf_obj), encoding="utf-8")
+        cfg_mut = mongrelkv.MongrelKvConfig(allowed_dirs=(str(d_mut),))
+        self.assertFalse(cfg_mut.immutable_page_cache)
+
+        p_ok1, _ = mongrelkv.validate_mongrel_kv_request({"mongrel_kv": {"page_path": "live.mkkv"}}, cfg_mut, arch="gemma4")
+        p_ok2, _ = mongrelkv.validate_mongrel_kv_request({"mongrel_kv": {"page_path": "live.mkkv"}}, cfg_mut, arch="gemma4")
+        assert p_ok1 is not None and p_ok2 is not None
+        self.assertEqual(cfg_mut.cache_stats()["digest_hits"], 1)
+
+        # In-place overwrite with IDENTICAL byte length AND IDENTICAL mtime containing corrupt header flags
+        orig_st = p_mut.stat()
+        corrupt = bytearray(src_bytes)
+        corrupt[18] = 1  # non-zero flags
+        self.assertEqual(len(corrupt), len(src_bytes))
+        p_mut.write_bytes(bytes(corrupt))
+        os.utime(p_mut, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        with self.assertRaises(RequestError, msg="same-mtime/same-size tamper MUST miss digest cache and fail closed"):
+            mongrelkv.validate_mongrel_kv_request({"mongrel_kv": {"page_path": "live.mkkv"}}, cfg_mut, arch="gemma4")
+
+        # Restore page, then tamper manifest in-place with identical mtime to expired valid_to_ts=1000
+        p_mut.write_bytes(src_bytes)
+        os.utime(p_mut, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        orig_mf_st = mf_mut.stat()
+        mf_exp = dict(mf_obj, valid_to_ts=1000)
+        mf_mut.write_text(json.dumps(mf_exp), encoding="utf-8")
+        os.utime(mf_mut, ns=(orig_mf_st.st_atime_ns, orig_mf_st.st_mtime_ns))
+        with self.assertRaises(RequestError, msg="same-mtime expired manifest MUST miss digest cache and fail closed"):
+            mongrelkv.validate_mongrel_kv_request({"mongrel_kv": {"page_path": "live.mkkv"}}, cfg_mut, arch="gemma4")
+        mf_mut.write_text(json.dumps(mf_obj), encoding="utf-8")
+
+        # 4. Opt-in immutable path cache: skips disk on repeat, isolates tenants, re-checks CRC32, respects invalidate_caches()
+        cfg_imm = mongrelkv.MongrelKvConfig(
+            allowed_dirs=(str(d_mut),),
+            immutable_page_cache=True,
+            immutable_page_cache_max_entries=2,
+        )
+        exp_crc = f"{zlib.crc32(src_bytes) & 0xFFFFFFFF:08x}"
+        plan_i1, _ = mongrelkv.validate_mongrel_kv_request(
+            {"mongrel_kv": {"page_path": "live.mkkv", "tenant_id": "t1", "crc32": exp_crc}},
+            cfg_imm,
+            arch="gemma4",
+        )
+        assert plan_i1 is not None
+        self.assertEqual(cfg_imm.cache_stats()["immutable_misses"], 1)
+
+        # Delete file from disk -> same tenant MUST hit immutable cache with zero opens!
+        p_mut.unlink()
+        with mock.patch("os.open", side_effect=AssertionError("immutable cache hit must not open disk files")):
+            plan_i2, _ = mongrelkv.validate_mongrel_kv_request(
+                {"mongrel_kv": {"page_path": "live.mkkv", "tenant_id": "t1", "crc32": exp_crc}},
+                cfg_imm,
+                arch="gemma4",
+            )
+        assert plan_i2 is not None
+        self.assertEqual(cfg_imm.cache_stats()["immutable_hits"], 1)
+        # Wrong CRC32 MUST STILL fail closed on immutable cache hit!
+        with self.assertRaises(RequestError):
+            mongrelkv.validate_mongrel_kv_request(
+                {"mongrel_kv": {"page_path": "live.mkkv", "tenant_id": "t1", "crc32": "00000000"}},
+                cfg_imm,
+                arch="gemma4",
+            )
+        # Different tenant_id MUST MISS immutable cache (and fail because file was unlinked)!
+        with self.assertRaises(RequestError):
+            mongrelkv.validate_mongrel_kv_request(
+                {"mongrel_kv": {"page_path": "live.mkkv", "tenant_id": "t2"}},
+                cfg_imm,
+                arch="gemma4",
+            )
+        # invalidate_caches() clears immutable cache so t1 now misses disk!
+        cfg_imm.invalidate_caches()
+        with self.assertRaises(RequestError):
+            mongrelkv.validate_mongrel_kv_request(
+                {"mongrel_kv": {"page_path": "live.mkkv", "tenant_id": "t1"}},
+                cfg_imm,
+                arch="gemma4",
+            )
+
+        # 5. scope_id=8 mixed-quant v2 (BF16 + INT8_G32 + INT4_G32) validation + digest cache hit
+        nkv, ntok, hd = 2, 2, 64
+        nel = ntok * nkv * hd
+        s8 = bytearray(struct.pack("<4sHBBHHIHH", b"MKKV", 2, 8, 0xFF, 0, nkv, ntok, 3, 0))
+        for lid, qid in ((5, 1), (17, 2), (29, 3)):
+            lgs = 0 if qid == 1 else 32
+            dlen = nel * 2 if qid == 1 else (nel if qid == 2 else nel // 2)
+            slen = 0 if qid == 1 else (nel // 32) * 2
+            s8.extend(struct.pack("<HHBBBBIIII", lid, hd, qid, lgs, 0, 0, dlen, dlen, slen, slen))
+            if qid == 1:
+                s8.extend(b"\x80\x3e" * (dlen))
+            else:
+                s8.extend(b"\x11" * (dlen * 2))
+                s8.extend(b"\x00\x38" * (slen))
+        s8_b64 = base64.b64encode(bytes(s8)).decode("ascii")
+        cfg_s8 = mongrelkv.MongrelKvConfig(allow_inline=True)
+        ps8_1, ss8_1 = mongrelkv.validate_mongrel_kv_request(
+            {"mongrel_kv": {"page_b64": s8_b64, "pos_offset": 8}}, cfg_s8, arch="gemma4"
+        )
+        ps8_2, ss8_2 = mongrelkv.validate_mongrel_kv_request(
+            {"mongrel_kv": {"page_b64": s8_b64, "pos_offset": 8}}, cfg_s8, arch="gemma4"
+        )
+        assert ps8_1 is not None and ps8_2 is not None
+        self.assertEqual(ss8_1, ss8_2)
+        self.assertEqual(ps8_1.page_sha256, hashlib.sha256(bytes(s8)).hexdigest())
+        self.assertEqual(cfg_s8.cache_stats()["digest_hits"], 1)
 
 
 if __name__ == "__main__":

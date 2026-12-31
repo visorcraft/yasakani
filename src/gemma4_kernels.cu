@@ -571,12 +571,15 @@ __global__ void __launch_bounds__(64 * RPB) g4_attn_sl_part_kernel(
     const uint16_t* __restrict__ q16, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const int* __restrict__ d_pos, const uint8_t* __restrict__ wk, int M,
     float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc,
-    int swa_skip_lo, int swa_skip_hi) {
+    const int* __restrict__ d_swa_skip) {
   pdl_wait(); pdl_trigger();
   constexpr int TILE = 16;
   constexpr int BTHREADS = 64 * RPB;
   __shared__ __align__(16) uint16_t s_k[TILE][256];
   __shared__ __align__(16) uint16_t s_v[TILE][256];
+
+  const int swa_skip_lo = d_swa_skip ? d_swa_skip[0] : 0;
+  const int swa_skip_hi = d_swa_skip ? d_swa_skip[1] : 0;
 
   const int hk = blockIdx.x, sp = blockIdx.y, m0 = blockIdx.z * RPB;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -797,16 +800,16 @@ void launch_g4_attn_sl(const uint16_t* q16, const uint16_t* kc, const uint16_t* 
                        const int* d_pos, const uint8_t* wk, int M,
                        float* pm, float* pl, float* pacc,
                        const int8_t* sg_o_in, int8_t* qx, float* alpha, int lo, cudaStream_t st,
-                       int swa_skip_lo, int swa_skip_hi) {
+                       const int* d_swa_skip) {
   if (M == 1) {
     launch_k(g4_attn_sl_part_kernel<1>, dim3(G4_SL_KVH, G4_SPLITS_SL, 1), dim3(64), 0, st,
-             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, swa_skip_lo, swa_skip_hi);
+             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, d_swa_skip);
   } else if (M == 2) {
     launch_k(g4_attn_sl_part_kernel<2>, dim3(G4_SL_KVH, G4_SPLITS_SL, 1), dim3(128), 0, st,
-             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, swa_skip_lo, swa_skip_hi);
+             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, d_swa_skip);
   } else {
     launch_k(g4_attn_sl_part_kernel<4>, dim3(G4_SL_KVH, G4_SPLITS_SL, (M + 3) / 4), dim3(256), 0, st,
-             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, swa_skip_lo, swa_skip_hi);
+             q16, kc, vc, d_pos, wk, M, pm, pl, pacc, d_swa_skip);
   }
   launch_k(g4_attn_comb_a8_kernel, dim3(16, M), dim3(512), 0, st,
            pm, pl, pacc, G4_SPLITS_SL, 256, sg_o_in, qx, alpha, lo);

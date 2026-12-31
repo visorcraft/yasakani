@@ -555,6 +555,10 @@ EngineQwen4::EngineQwen4(const std::string& yq4_path, const std::string& ple_pat
     throw std::runtime_error("YSKN_Q4_DYNAMIC_KV requires CUDA");
 #endif
   }
+  if (const char* mk_mb = std::getenv("YSKN_MONGRELKV_GPU_CACHE_MB"); mk_mb && *mk_mb) {
+    const int v = std::atoi(mk_mb);
+    mk_gpu_cache_max_bytes_ = (v > 0) ? (static_cast<size_t>(v) * 1024u * 1024u) : 0u;
+  }
   ck(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, cur_dev), "getSMCount");
 
   is_hip_ = q4_is_hip_build();
@@ -1381,6 +1385,17 @@ void EngineQwen4::release_resources() noexcept {
   ple_stage_busy_ = false;
 
   destroy_graph();
+  clear_mongrel_kv_cache();
+  if (ev_mk_stage_done_) {
+    (void)cudaEventDestroy(ev_mk_stage_done_);
+    ev_mk_stage_done_ = nullptr;
+  }
+  mk_stage_busy_ = false;
+  if (h_mk_stage_) {
+    (void)cudaFreeHost(h_mk_stage_);
+    h_mk_stage_ = nullptr;
+    h_mk_stage_cap_ = 0;
+  }
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
   kv_pages_.reset();
 #endif
@@ -6521,7 +6536,350 @@ void EngineQwen4::clear_mongrel_kv() {
   reset();
 }
 
+void EngineQwen4::clear_mongrel_kv_cache() noexcept {
+  if (mk_gpu_lru_.empty()) {
+    mk_gpu_index_.clear();
+    mk_gpu_cache_bytes_ = 0;
+    return;
+  }
+  if (st_) (void)cudaStreamSynchronize(st_);
+  for (Q4HydratedEntry& e : mk_gpu_lru_) {
+    if (e.dev_buf) {
+      (void)cudaFree(e.dev_buf);
+      e.dev_buf = nullptr;
+    }
+  }
+  mk_gpu_index_.clear();
+  mk_gpu_lru_.clear();
+  mk_gpu_cache_bytes_ = 0;
+}
+
+uint8_t* EngineQwen4::ensure_mk_stage(size_t need_bytes) {
+  if (need_bytes == 0u) return h_mk_stage_;
+  if (mk_stage_busy_ && ev_mk_stage_done_) {
+    ck(cudaEventSynchronize(ev_mk_stage_done_), "EngineQwen4::ensure_mk_stage sync");
+    mk_stage_busy_ = false;
+  }
+  if (need_bytes > kQ4MaxPinnedStageBytes) return nullptr;
+  if (!ev_mk_stage_done_) {
+    ck(cudaEventCreateWithFlags(&ev_mk_stage_done_, cudaEventDisableTiming), "EngineQwen4::ensure_mk_stage event");
+  }
+  if (need_bytes > h_mk_stage_cap_) {
+    const size_t alloc_sz = std::min<size_t>(kQ4MaxPinnedStageBytes,
+                                             std::max<size_t>(need_bytes, (need_bytes + 4095u) & ~size_t(4095u)));
+    uint8_t* new_buf = nullptr;
+    const cudaError_t e = cudaMallocHost(&new_buf, alloc_sz);
+    if (e != cudaSuccess || !new_buf) {
+      (void)cudaGetLastError();
+      throw std::runtime_error(std::string("mongrelkv: Qwen4 pinned staging allocation failed: ") +
+                               cudaGetErrorString(e));
+    }
+    if (h_mk_stage_) (void)cudaFreeHost(h_mk_stage_);
+    h_mk_stage_ = new_buf;
+    h_mk_stage_cap_ = alloc_sz;
+  }
+  return h_mk_stage_;
+}
+
+void EngineQwen4::rollback_mongrel_kv_phase2(const std::vector<std::pair<void*, size_t>>& written_spans) noexcept {
+  if (st_) (void)cudaStreamSynchronize(st_);
+  mk_stage_busy_ = false;
+  for (const auto& sp : written_spans) {
+    if (sp.first && sp.second > 0u) {
+      (void)cudaMemsetAsync(sp.first, 0, sp.second, st_);
+    }
+  }
+  if (st_) (void)cudaStreamSynchronize(st_);
+  try {
+    reset();
+  } catch (...) {
+    pos_ = 0;
+    rope_delta_ = 0;
+    staged_verify_active_ = false;
+    staged_verify_M_ = 0;
+    staged_verify_pos0_ = 0;
+    frontier_logits_.invalidate();
+    hybrid_.reset();
+    invalidate_checkpoints();
+    reset_token_history(0);
+    if (st_) (void)cudaStreamSynchronize(st_);
+  }
+  (void)cudaGetLastError();
+}
+
+void EngineQwen4::commit_q4_hydrated(const uint8_t* src_base, bool src_is_device, bool src_is_pinned_slab,
+                                     Q4HydratedEntry& layout, const Q4HydratedKey* cache_key_to_insert,
+                                     int32_t* out_n_tokens) {
+  const int32_t n_pos = layout.n_pos;
+  if (n_pos <= 0 || n_pos > kv_limit_) {
+    throw std::runtime_error("mongrelkv: MHSP n_pos out of range or exceeds active KV limit");
+  }
+  if (loop_.on) {
+    throw std::runtime_error("mongrelkv: Looped-Qwen4 extra passes are not supported for MHSP state hydration");
+  }
+
+  // Reserve dynamic KV before mutating GPU buffers (no GPU state mutated if reserve_kv refuses).
+  reserve_kv(n_pos);
+
+  // Optional bounded GPU cache allocation (stream-scoped eviction sync; OOM degrades gracefully).
+  uint8_t* cached_dev = nullptr;
+  const bool want_cache = (!src_is_device && cache_key_to_insert != nullptr && mk_gpu_cache_max_bytes_ > 0u &&
+                           mk_gpu_cache_max_entries_ > 0u && layout.dev_bytes > 0u &&
+                           layout.dev_bytes <= mk_gpu_cache_max_bytes_);
+  if (want_cache) {
+    bool evicted = false;
+    while (!mk_gpu_lru_.empty() &&
+           (mk_gpu_lru_.size() >= mk_gpu_cache_max_entries_ ||
+            mk_gpu_cache_bytes_ + layout.dev_bytes > mk_gpu_cache_max_bytes_)) {
+      if (!evicted && st_) {
+        ck(cudaStreamSynchronize(st_), "inject_mongrel_kv evict sync");
+        evicted = true;
+      }
+      Q4HydratedEntry& victim = mk_gpu_lru_.back();
+      mk_gpu_index_.erase(victim.key);
+      if (victim.dev_buf) (void)cudaFree(victim.dev_buf);
+      mk_gpu_cache_bytes_ -= victim.dev_bytes;
+      mk_gpu_lru_.pop_back();
+    }
+    if (cudaMalloc(&cached_dev, layout.dev_bytes) != cudaSuccess || !cached_dev) {
+      cached_dev = nullptr;
+      (void)cudaGetLastError();
+    }
+  }
+
+  try {
+    ck(cudaStreamSynchronize(st_ple_), "inject_mongrel_kv sync ple");
+    ck(cudaStreamSynchronize(st_), "inject_mongrel_kv sync");
+  } catch (...) {
+    if (cached_dev) (void)cudaFree(cached_dev);
+    throw;
+  }
+
+  std::vector<std::pair<void*, size_t>> written_spans;
+  written_spans.reserve(static_cast<size_t>(n_qsa_base_) * 20u + 8u);
+
+  struct Phase2Guard {
+    EngineQwen4* self = nullptr;
+    std::vector<std::pair<void*, size_t>>* spans = nullptr;
+    uint8_t** pending_cache_dev = nullptr;
+    bool committed = false;
+    ~Phase2Guard() noexcept {
+      if (!committed && self) {
+        if (pending_cache_dev && *pending_cache_dev) {
+          if (self->st_) (void)cudaStreamSynchronize(self->st_);
+          (void)cudaFree(*pending_cache_dev);
+          *pending_cache_dev = nullptr;
+        }
+        self->rollback_mongrel_kv_phase2(*spans);
+      }
+    }
+  } guard{this, &written_spans, &cached_dev, false};
+
+  auto pinned_chunked_h2d = [&](void* dst_dev, const uint8_t* src_host, size_t bytes, const char* where) {
+    if (!dst_dev || !src_host || bytes == 0u) return;
+    constexpr size_t kChunk = 4u * 1024u * 1024u;
+    size_t off = 0u;
+    while (off < bytes) {
+      const size_t n = std::min<size_t>(kChunk, bytes - off);
+      uint8_t* slab = ensure_mk_stage(n);
+      std::memcpy(slab, src_host + off, n);
+      ck(cudaMemcpyAsync(static_cast<uint8_t*>(dst_dev) + off, slab, n, cudaMemcpyHostToDevice, st_), where);
+      if (ev_mk_stage_done_) {
+        ck(cudaEventRecord(ev_mk_stage_done_, st_), "q4 inject chunk event");
+        mk_stage_busy_ = true;
+      }
+      off += n;
+    }
+  };
+
+  const uint8_t* mat_base = src_base;
+  bool mat_is_device = src_is_device;
+  bool mat_is_pinned = src_is_pinned_slab;
+
+  if (cached_dev != nullptr) {
+    if (src_is_pinned_slab) {
+      ck(cudaMemcpyAsync(cached_dev, src_base, layout.dev_bytes, cudaMemcpyHostToDevice, st_),
+         "inject q4 cache h2d");
+      if (ev_mk_stage_done_) {
+        ck(cudaEventRecord(ev_mk_stage_done_, st_), "inject q4 stage event");
+        mk_stage_busy_ = true;
+      }
+    } else {
+      pinned_chunked_h2d(cached_dev, src_base, layout.dev_bytes, "inject q4 cache chunk h2d");
+    }
+    mat_base = cached_dev;
+    mat_is_device = true;
+    mat_is_pinned = false;
+  }
+
+  auto copy_to_dev = [&](void* dst_dev, size_t src_off, size_t bytes, const char* where) {
+    if (!dst_dev || bytes == 0u) return;
+    written_spans.emplace_back(dst_dev, bytes);
+    if (mat_is_device) {
+      ck(cudaMemcpyAsync(dst_dev, mat_base + src_off, bytes, cudaMemcpyDeviceToDevice, st_), where);
+    } else if (mat_is_pinned) {
+      ck(cudaMemcpyAsync(dst_dev, mat_base + src_off, bytes, cudaMemcpyHostToDevice, st_), where);
+    } else {
+      pinned_chunked_h2d(dst_dev, mat_base + src_off, bytes, where);
+    }
+  };
+
+  ple_stage_busy_ = false;
+  frontier_logits_.invalidate();
+  staged_verify_active_ = false;
+  staged_verify_M_ = 0;
+  staged_verify_pos0_ = 0;
+
+  if (n_gdn_base_ > 0) {
+    copy_to_dev(d_gdn_S_pool_, layout.gdn_s_off, layout.gdn_s_bytes, "inject q4 gdn S");
+    copy_to_dev(d_gdn_conv_pool_, layout.gdn_conv_off, layout.gdn_conv_bytes, "inject q4 gdn conv");
+  }
+  if (layout.ple_conv_bytes > 0u && ple_layer_idx_ >= 0 && layers_[ple_layer_idx_].ple_conv_st != nullptr) {
+    copy_to_dev(layers_[ple_layer_idx_].ple_conv_st, layout.ple_conv_off, layout.ple_conv_bytes, "inject q4 ple conv");
+  }
+  copy_to_dev(d_ple_ctx2_, layout.ple_ctx2_off, 2u * sizeof(int32_t), "inject q4 ple ctx2");
+
+  const size_t n_pool = layout.n_pool;
+  for (auto& lw : layers_) {
+    if (!lw.is_qsa) continue;
+    const Q4HydratedQsaSpan& sp = layout.qsa_spans[static_cast<size_t>(lw.qsa_idx)];
+    if (!use_rotg4_) {
+      for (int h = 0; h < 2; ++h) {
+        const size_t dst_off = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_) * 256u;
+        const size_t src_bytes = static_cast<size_t>(h) * static_cast<size_t>(n_pos) * 256u * sizeof(uint16_t);
+        const size_t len_bytes = static_cast<size_t>(n_pos) * 256u * sizeof(uint16_t);
+        copy_to_dev(lw.k_bf16 + dst_off, sp.k_bf16_off + src_bytes, len_bytes, "inject q4 k_bf16");
+        copy_to_dev(lw.v_bf16 + dst_off, sp.v_bf16_off + src_bytes, len_bytes, "inject q4 v_bf16");
+      }
+    } else {
+      for (int h = 0; h < 2; ++h) {
+        const size_t dst_row = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_);
+        const size_t src_row = static_cast<size_t>(h) * static_cast<size_t>(n_pos);
+        copy_to_dev(lw.rotg4.kp + dst_row * 128u, sp.kp_off + src_row * 128u, static_cast<size_t>(n_pos) * 128u,
+                    "inject q4 kp");
+        copy_to_dev(lw.rotg4.vp + dst_row * 128u, sp.vp_off + src_row * 128u, static_cast<size_t>(n_pos) * 128u,
+                    "inject q4 vp");
+        copy_to_dev(lw.rotg4.ks + dst_row, sp.ks_off + src_row * sizeof(uint64_t),
+                    static_cast<size_t>(n_pos) * sizeof(uint64_t), "inject q4 ks");
+        copy_to_dev(lw.rotg4.vs + dst_row, sp.vs_off + src_row * sizeof(uint64_t),
+                    static_cast<size_t>(n_pos) * sizeof(uint64_t), "inject q4 vs");
+      }
+      const size_t sink_b = 2u * Q4RotG4Layer::kSinks * 256u * sizeof(uint16_t);
+      const size_t ring_b = 2u * Q4RotG4Layer::kRing * 256u * sizeof(uint16_t);
+      copy_to_dev(lw.rotg4.ksink, sp.ksink_off, sink_b, "inject q4 ksink");
+      copy_to_dev(lw.rotg4.vsink, sp.vsink_off, sink_b, "inject q4 vsink");
+      copy_to_dev(lw.rotg4.kring, sp.kring_off, ring_b, "inject q4 kring");
+      copy_to_dev(lw.rotg4.vring, sp.vring_off, ring_b, "inject q4 vring");
+      copy_to_dev(lw.rotg4.rtag, sp.rtag_off, Q4RotG4Layer::kRing * sizeof(int32_t), "inject q4 rtag");
+    }
+    if (n_pool > 0u) {
+      copy_to_dev(lw.idx_kp_fp8, sp.idx_fp8_off, n_pool * 128u, "inject q4 idx_fp8");
+      copy_to_dev(lw.idx_kp_sc, sp.idx_sc_off, n_pool * sizeof(float), "inject q4 idx_sc");
+    }
+    copy_to_dev(lw.idx_tail_k, sp.tail_k_off, 128u * sizeof(float), "inject q4 idx_tail_k");
+    copy_to_dev(lw.idx_tail_pos0, sp.tail_meta_off, sizeof(int32_t), "inject q4 idx_tail_pos0");
+    copy_to_dev(lw.idx_tail_len, sp.tail_meta_off + sizeof(int32_t), sizeof(int32_t), "inject q4 idx_tail_len");
+  }
+
+  if (mat_is_pinned && ev_mk_stage_done_) {
+    ck(cudaEventRecord(ev_mk_stage_done_, st_), "inject q4 direct stage event");
+    mk_stage_busy_ = true;
+  }
+
+  // Speculative/MTP/DFlash2 rollback safety: wipe drafter KV rings so stale prior-tenant draft state cannot leak.
+  if (dflash_) {
+    for (int l = 0; l < Q4DFlash2::kLayers; ++l) {
+      ck(cudaMemsetAsync(dflash_->ring_k(l), 0, Q4DFlash2::kRingBytes, st_), "inject q4 clear dflash k");
+      ck(cudaMemsetAsync(dflash_->ring_v(l), 0, Q4DFlash2::kRingBytes, st_), "inject q4 clear dflash v");
+    }
+  }
+
+  ck(cudaStreamSynchronize(st_), "inject_mongrel_kv finish sync");
+  ck(cudaGetLastError(), "inject_mongrel_kv status");
+  mk_stage_busy_ = false;
+
+  // Commit GPU hydrated cache entry ONLY after stream-scoped sync succeeds.
+  if (cached_dev != nullptr && cache_key_to_insert != nullptr) {
+    Q4HydratedEntry entry = layout;
+    entry.key = *cache_key_to_insert;
+    entry.dev_buf = cached_dev;
+    const auto old_it = mk_gpu_index_.find(entry.key);
+    if (old_it != mk_gpu_index_.end()) {
+      if (old_it->second->dev_buf) (void)cudaFree(old_it->second->dev_buf);
+      mk_gpu_cache_bytes_ -= old_it->second->dev_bytes;
+      mk_gpu_lru_.erase(old_it->second);
+      mk_gpu_index_.erase(old_it);
+    }
+    mk_gpu_lru_.push_front(std::move(entry));
+    mk_gpu_index_[*cache_key_to_insert] = mk_gpu_lru_.begin();
+    mk_gpu_cache_bytes_ += layout.dev_bytes;
+    cached_dev = nullptr;
+  }
+
+  pos_ = n_pos;
+  rope_delta_ = 0;
+  ple_ctx2_h_[0] = layout.ple_ctx2[0];
+  ple_ctx2_h_[1] = layout.ple_ctx2[1];
+  if (dflash_) dflash_->set_kv_pos(0);
+  hybrid_.reset();
+  invalidate_checkpoints();
+  reset_token_history(0);
+  if (!layout.tok_hist.empty()) {
+    append_committed_tokens(layout.tok_hist.data(), static_cast<int>(layout.tok_hist.size()));
+    if (hybrid_.enabled()) {
+      hybrid_.append_tokens(layout.tok_hist.data(), static_cast<int>(layout.tok_hist.size()));
+    }
+  }
+  trim_kv();
+  guard.committed = true;
+  if (out_n_tokens) *out_n_tokens = n_pos;
+}
+
+void EngineQwen4::inject_mongrel_kv_wire(const uint8_t* wire_bytes, size_t wire_len, int64_t pos_offset,
+                                         int64_t captured_token_origin, int32_t* out_n_tokens) {
+  if (!wire_bytes || wire_len == 0u || wire_len > yskn::core::kMongrelKvMaxPageBytes) {
+    throw std::runtime_error("mongrelkv: wire buffer empty or exceeds 256 MiB ceiling");
+  }
+  if (pos_offset != 0 || captured_token_origin != 0) {
+    throw std::runtime_error("mongrelkv: Qwen4 MHSP pages require pos_offset == 0 and captured_token_origin == 0");
+  }
+  if (loop_.on) {
+    throw std::runtime_error("mongrelkv: Looped-Qwen4 extra passes are not supported for MHSP state hydration");
+  }
+
+  Q4HydratedKey key{};
+  key.wire_len = wire_len;
+  key.use_rotg4 = use_rotg4_;
+  const bool cache_enabled = (mk_gpu_cache_max_bytes_ > 0u && mk_gpu_cache_max_entries_ > 0u);
+  if (cache_enabled) {
+    yskn::core::mongrelkv_sha256(wire_bytes, wire_len, key.wire_sha256.data());
+    key.wire_crc32 = yskn::core::mongrelkv_crc32(wire_bytes, wire_len);
+    const auto it = mk_gpu_index_.find(key);
+    if (it != mk_gpu_index_.end()) {
+      mk_gpu_lru_.splice(mk_gpu_lru_.begin(), mk_gpu_lru_, it->second);
+      ++mk_gpu_cache_hits_;
+      Q4HydratedEntry& cached = *it->second;
+      commit_q4_hydrated(cached.dev_buf, /*src_is_device=*/true, /*src_is_pinned_slab=*/false, cached, nullptr,
+                         out_n_tokens);
+      return;
+    }
+    ++mk_gpu_cache_misses_;
+  }
+
+  yskn::core::StagedMongrelKv staged;
+  std::string err;
+  if (!yskn::core::mongrelkv_stage_wire_bytes(wire_bytes, wire_len, pos_offset, captured_token_origin, staged, err)) {
+    throw std::runtime_error(err);
+  }
+  inject_mongrel_kv_impl(staged, cache_enabled ? &key : nullptr, out_n_tokens);
+}
+
 void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, int32_t* out_n_tokens) {
+  inject_mongrel_kv_impl(staged, nullptr, out_n_tokens);
+}
+
+void EngineQwen4::inject_mongrel_kv_impl(const yskn::core::StagedMongrelKv& staged, const Q4HydratedKey* cache_key,
+                                         int32_t* out_n_tokens) {
   if (staged.format != MK_FORMAT_MHSP) {
     throw std::runtime_error("mongrelkv: EngineQwen4 supports MHSP v1/v2 hybrid pages only");
   }
@@ -6542,7 +6900,7 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     throw std::runtime_error("mongrelkv: MHSP n_pos out of range or exceeds active KV limit");
   }
 
-  // Phase 1: Validate all MHSP geometry fields strictly against EngineQwen4 before touching GPU state.
+  // Phase 1: Validate all MHSP geometry fields AND layer slot indices strictly before touching GPU state.
   if (static_cast<int>(hdr.hidden) != H_ || static_cast<int>(hdr.n_layers) != L_ ||
       static_cast<int>(hdr.n_qsa) != n_qsa_base_ || static_cast<int>(hdr.n_gdn) != n_gdn_base_ ||
       hdr.n_kv_heads != 2u || hdr.head_dim != 256u || hdr.idx_hd != 128u || hdr.idx_kpool != 4u || hdr.hc != 4u ||
@@ -6558,6 +6916,10 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
   for (int l = 0; l < L_; ++l) {
     layer_gdn_idx[static_cast<size_t>(l)] = layers_[static_cast<size_t>(l)].gdn_idx;
     layer_qsa_idx[static_cast<size_t>(l)] = layers_[static_cast<size_t>(l)].qsa_idx;
+    if (layers_[static_cast<size_t>(l)].is_qsa &&
+        (layers_[static_cast<size_t>(l)].qsa_idx < 0 || layers_[static_cast<size_t>(l)].qsa_idx >= n_qsa_base_)) {
+      throw std::runtime_error("mongrelkv: invalid Qwen4 QSA layer slot index");
+    }
   }
   std::vector<const yskn::core::StagedMhspLayer*> gdn_layers;
   std::vector<const yskn::core::StagedMhspLayer*> qsa_layers;
@@ -6567,12 +6929,8 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     throw std::runtime_error(err);
   }
 
-  // Stage GDN recurrent states [n_gdn, 32, 128, 128] (NV, DK, DV) + GDN conv states [n_gdn, 8192, 3].
   constexpr size_t kGdnSFloats = 32u * 128u * 128u;
   constexpr size_t kGdnConvFloats = 8192u * 3u;
-  std::vector<float> staged_gdn_s(static_cast<size_t>(n_gdn_base_) * kGdnSFloats, 0.0f);
-  std::vector<float> staged_gdn_conv(static_cast<size_t>(n_gdn_base_) * kGdnConvFloats, 0.0f);
-
   for (int i = 0; i < n_gdn_base_; ++i) {
     const yskn::core::StagedMhspLayer& ml = *gdn_layers[static_cast<size_t>(i)];
     if ((ml.row.presence & MK_MHSP_PRESENCE_GDN) == 0 || (ml.row.presence & MK_MHSP_PRESENCE_CONV) == 0) {
@@ -6583,31 +6941,11 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     }
   }
 
-  // Stage PLE conv state [8192, 9] + ple_ctx2[2] (left-padded with ple_meta_.eos_id).
-  std::vector<float> staged_ple_conv;
-  if (ple_layer_idx_ >= 0 && layers_[ple_layer_idx_].ple_conv_st != nullptr) {
-    if (!page.ple_conv.empty()) {
-      if (page.ple_conv.size() != 9u * 8192u) {
-        throw std::runtime_error("mongrelkv: MHSP ple_conv dimensions do not match Qwen4 [9, 8192]");
-      }
-      staged_ple_conv.resize(9u * 8192u);
-      if (!yskn::core::mongrelkv_mhsp_ple_conv_to_qwen4(page.ple_conv.data(), 9u, 8192u, staged_ple_conv.data(), err)) {
-        throw std::runtime_error(err);
-      }
-    } else {
-      staged_ple_conv.assign(9u * 8192u, 0.0f);
-    }
-  }
-  int32_t ple_ctx2_new[2] = {ple_meta_.eos_id, ple_meta_.eos_id};
-  if (page.tok_hist.size() >= 2u) {
-    ple_ctx2_new[0] = page.tok_hist[page.tok_hist.size() - 2u];
-    ple_ctx2_new[1] = page.tok_hist[page.tok_hist.size() - 1u];
-  } else if (page.tok_hist.size() == 1u) {
-    ple_ctx2_new[1] = page.tok_hist[0];
+  const bool has_ple_conv = (ple_layer_idx_ >= 0 && layers_[ple_layer_idx_].ple_conv_st != nullptr);
+  if (has_ple_conv && !page.ple_conv.empty() && page.ple_conv.size() != 9u * 8192u) {
+    throw std::runtime_error("mongrelkv: MHSP ple_conv dimensions do not match Qwen4 [9, 8192]");
   }
 
-  // Stage QSA KV (both 4-bit RotG4 + exact rotated BF16 sink/ring AND direct BF16 mode) + FP8 Indexer + tail sum
-  // in parallel across layers/tiles with ZERO full-layer FP32 expansion!
   const size_t kv_elems = static_cast<size_t>(n_pos) * 2u * 256u;
   const size_t n_pool = static_cast<size_t>(n_pos / 4);
   if (hdr.kv_type != MK_HYBRID_KV_F16 && hdr.kv_type != MK_HYBRID_KV_Q8_0) {
@@ -6616,38 +6954,6 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
   const size_t exp_kv_bytes = (hdr.kv_type == MK_HYBRID_KV_F16)
                                   ? (static_cast<size_t>(n_pos) * 2u * 256u * 2u)
                                   : (static_cast<size_t>(n_pos) * 2u * (256u / 32u) * 34u);
-
-  struct StagedQsaHost {
-    // BF16 mode
-    std::vector<uint16_t> k_bf16, v_bf16;       // [2, n_pos, 256]
-    // RotG4 mode
-    std::vector<uint8_t> kp, vp;                // [2, n_pos, 128]
-    std::vector<uint64_t> ks, vs;               // [2, n_pos]
-    std::vector<uint16_t> ksink, vsink;         // [2, 16, 256]
-    std::vector<uint16_t> kring, vring;         // [2, 512, 256]
-    std::vector<int32_t> rtag;                  // [512]
-    // FP8 Indexer + running unpooled tail sum
-    std::vector<uint8_t> idx_fp8;               // [n_pool, 128]
-    std::vector<float> idx_sc;                  // [n_pool]
-    std::vector<float> tail_k;                  // [128]
-    int32_t tail_pos0 = 0;
-    int32_t tail_len = 0;
-  };
-  std::vector<StagedQsaHost> staged_qsa(static_cast<size_t>(n_qsa_base_));
-
-  enum class PackTaskKind : uint8_t { GdnLayer = 0, QsaKvTile = 1, QsaIndexer = 2 };
-  struct PackTask {
-    PackTaskKind kind = PackTaskKind::GdnLayer;
-    int idx = 0;
-    int32_t t_begin = 0;
-    int32_t t_end = 0;
-  };
-  std::vector<PackTask> tasks;
-  constexpr int32_t kTokenTile = 64;
-
-  for (int i = 0; i < n_gdn_base_; ++i) {
-    tasks.push_back(PackTask{PackTaskKind::GdnLayer, i, 0, 0});
-  }
 
   for (int q = 0; q < n_qsa_base_; ++q) {
     const yskn::core::StagedMhspLayer& ml = *qsa_layers[static_cast<size_t>(q)];
@@ -6663,32 +6969,128 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     if (ml.indexer_pooled_keys.size() != n_pool * 128u) {
       throw std::runtime_error("mongrelkv: MHSP indexer_pooled_keys length mismatch");
     }
+  }
 
-    StagedQsaHost& dst = staged_qsa[static_cast<size_t>(q)];
+  // Compute exact 16-byte-aligned contiguous layout inside single reusable pinned slab / GPU cache buffer.
+  Q4HydratedEntry layout{};
+  layout.n_pos = n_pos;
+  layout.n_pool = n_pool;
+  layout.tok_hist = page.tok_hist;
+  layout.ple_ctx2[0] = ple_meta_.eos_id;
+  layout.ple_ctx2[1] = ple_meta_.eos_id;
+  if (page.tok_hist.size() >= 2u) {
+    layout.ple_ctx2[0] = page.tok_hist[page.tok_hist.size() - 2u];
+    layout.ple_ctx2[1] = page.tok_hist[page.tok_hist.size() - 1u];
+  } else if (page.tok_hist.size() == 1u) {
+    layout.ple_ctx2[1] = page.tok_hist[0];
+  }
+
+  size_t total_bytes = 0u;
+  auto alloc_slice = [&](size_t bytes) -> size_t {
+    total_bytes = (total_bytes + 15u) & ~size_t(15u);
+    const size_t off = total_bytes;
+    total_bytes += bytes;
+    return off;
+  };
+
+  if (n_gdn_base_ > 0) {
+    layout.gdn_s_bytes = static_cast<size_t>(n_gdn_base_) * kGdnSFloats * sizeof(float);
+    layout.gdn_conv_bytes = static_cast<size_t>(n_gdn_base_) * kGdnConvFloats * sizeof(float);
+    layout.gdn_s_off = alloc_slice(layout.gdn_s_bytes);
+    layout.gdn_conv_off = alloc_slice(layout.gdn_conv_bytes);
+  }
+  if (has_ple_conv) {
+    layout.ple_conv_bytes = 9u * 8192u * sizeof(float);
+    layout.ple_conv_off = alloc_slice(layout.ple_conv_bytes);
+  }
+  layout.ple_ctx2_off = alloc_slice(2u * sizeof(int32_t));
+
+  layout.qsa_spans.resize(static_cast<size_t>(n_qsa_base_));
+  for (int q = 0; q < n_qsa_base_; ++q) {
+    Q4HydratedQsaSpan& sp = layout.qsa_spans[static_cast<size_t>(q)];
     if (!use_rotg4_) {
-      dst.k_bf16.resize(kv_elems);
-      dst.v_bf16.resize(kv_elems);
+      const size_t bf_b = kv_elems * sizeof(uint16_t);
+      sp.k_bf16_off = alloc_slice(bf_b);
+      sp.v_bf16_off = alloc_slice(bf_b);
     } else {
-      dst.kp.resize(2u * static_cast<size_t>(n_pos) * 128u);
-      dst.vp.resize(dst.kp.size());
-      dst.ks.resize(2u * static_cast<size_t>(n_pos));
-      dst.vs.resize(dst.ks.size());
-      dst.ksink.assign(2u * Q4RotG4Layer::kSinks * 256u, 0u);
-      dst.vsink.assign(2u * Q4RotG4Layer::kSinks * 256u, 0u);
-      dst.kring.assign(2u * Q4RotG4Layer::kRing * 256u, 0u);
-      dst.vring.assign(2u * Q4RotG4Layer::kRing * 256u, 0u);
-      dst.rtag.assign(Q4RotG4Layer::kRing, 0);
+      const size_t pay_b = 2u * static_cast<size_t>(n_pos) * 128u;
+      const size_t scl_b = 2u * static_cast<size_t>(n_pos) * sizeof(uint64_t);
+      const size_t sink_b = 2u * Q4RotG4Layer::kSinks * 256u * sizeof(uint16_t);
+      const size_t ring_b = 2u * Q4RotG4Layer::kRing * 256u * sizeof(uint16_t);
+      const size_t rtag_b = Q4RotG4Layer::kRing * sizeof(int32_t);
+      sp.kp_off = alloc_slice(pay_b);
+      sp.vp_off = alloc_slice(pay_b);
+      sp.ks_off = alloc_slice(scl_b);
+      sp.vs_off = alloc_slice(scl_b);
+      sp.ksink_off = alloc_slice(sink_b);
+      sp.vsink_off = alloc_slice(sink_b);
+      sp.kring_off = alloc_slice(ring_b);
+      sp.vring_off = alloc_slice(ring_b);
+      sp.rtag_off = alloc_slice(rtag_b);
     }
-    dst.idx_fp8.resize(n_pool * 128u);
-    dst.idx_sc.resize(n_pool);
+    if (n_pool > 0u) {
+      sp.idx_fp8_off = alloc_slice(n_pool * 128u);
+      sp.idx_sc_off = alloc_slice(n_pool * sizeof(float));
+    }
+    sp.tail_k_off = alloc_slice(128u * sizeof(float));
+    sp.tail_meta_off = alloc_slice(2u * sizeof(int32_t));
+  }
+  total_bytes = (total_bytes + 15u) & ~size_t(15u);
+  layout.dev_bytes = total_bytes;
 
+  // Acquire reusable pinned staging slab (or bounded overflow host vector streamed via pinned chunks).
+  std::vector<uint8_t> overflow_stage;
+  uint8_t* stage_base = ensure_mk_stage(total_bytes);
+  const bool stage_is_pinned = (stage_base != nullptr);
+  if (!stage_is_pinned) {
+    overflow_stage.resize(total_bytes);
+    stage_base = overflow_stage.data();
+  }
+
+  // Zero sink/ring/rtag/ple regions that may be partially populated.
+  std::memcpy(stage_base + layout.ple_ctx2_off, layout.ple_ctx2, 2u * sizeof(int32_t));
+  if (has_ple_conv) {
+    float* const dst_ple = reinterpret_cast<float*>(stage_base + layout.ple_conv_off);
+    if (!page.ple_conv.empty()) {
+      if (!yskn::core::mongrelkv_mhsp_ple_conv_to_qwen4(page.ple_conv.data(), 9u, 8192u, dst_ple, err)) {
+        throw std::runtime_error(err);
+      }
+    } else {
+      std::memset(dst_ple, 0, layout.ple_conv_bytes);
+    }
+  }
+  if (use_rotg4_) {
+    const size_t sink_b = 2u * Q4RotG4Layer::kSinks * 256u * sizeof(uint16_t);
+    const size_t ring_b = 2u * Q4RotG4Layer::kRing * 256u * sizeof(uint16_t);
+    const size_t rtag_b = Q4RotG4Layer::kRing * sizeof(int32_t);
+    for (int q = 0; q < n_qsa_base_; ++q) {
+      const Q4HydratedQsaSpan& sp = layout.qsa_spans[static_cast<size_t>(q)];
+      std::memset(stage_base + sp.ksink_off, 0, sink_b);
+      std::memset(stage_base + sp.vsink_off, 0, sink_b);
+      std::memset(stage_base + sp.kring_off, 0, ring_b);
+      std::memset(stage_base + sp.vring_off, 0, ring_b);
+      std::memset(stage_base + sp.rtag_off, 0, rtag_b);
+    }
+  }
+
+  enum class PackTaskKind : uint8_t { GdnLayer = 0, QsaKvTile = 1, QsaIndexer = 2 };
+  struct PackTask {
+    PackTaskKind kind = PackTaskKind::GdnLayer;
+    int idx = 0;
+    int32_t t_begin = 0;
+    int32_t t_end = 0;
+  };
+  std::vector<PackTask> tasks;
+  constexpr int32_t kTokenTile = 64;
+  for (int i = 0; i < n_gdn_base_; ++i) tasks.push_back(PackTask{PackTaskKind::GdnLayer, i, 0, 0});
+  for (int q = 0; q < n_qsa_base_; ++q) {
     for (int32_t t0 = 0; t0 < n_pos; t0 += kTokenTile) {
       tasks.push_back(PackTask{PackTaskKind::QsaKvTile, q, t0, std::min(n_pos, t0 + kTokenTile)});
     }
     tasks.push_back(PackTask{PackTaskKind::QsaIndexer, q, 0, 0});
   }
 
-  // Execute all GDN transposes, QSA KV direct/RotG4 tiles, and QSA FP8 indexer packing across exception-safe JoinAll workers.
+  // Execute all GDN transposes, QSA KV direct/RotG4 tiles, and QSA FP8 indexer packing directly into stage_base.
   {
     struct JoinAll {
       std::vector<std::thread> threads;
@@ -6711,46 +7113,73 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     std::string first_err;
     std::exception_ptr first_exc;
 
+    float* const gdn_s_base = (n_gdn_base_ > 0) ? reinterpret_cast<float*>(stage_base + layout.gdn_s_off) : nullptr;
+    float* const gdn_conv_base =
+        (n_gdn_base_ > 0) ? reinterpret_cast<float*>(stage_base + layout.gdn_conv_off) : nullptr;
+
     auto run_task = [&](const PackTask& task, std::string& lerr) -> bool {
       if (task.kind == PackTaskKind::GdnLayer) {
         const yskn::core::StagedMhspLayer& ml = *gdn_layers[static_cast<size_t>(task.idx)];
         return yskn::core::mongrelkv_mhsp_gdn_state_to_qwen4(
                    ml.gdn_state.data(), 32u, 128u, 128u,
-                   staged_gdn_s.data() + static_cast<size_t>(task.idx) * kGdnSFloats, lerr) &&
+                   gdn_s_base + static_cast<size_t>(task.idx) * kGdnSFloats, lerr) &&
                yskn::core::mongrelkv_mhsp_gdn_conv_to_qwen4(
                    ml.gdn_conv_state.data(), 3u, 8192u,
-                   staged_gdn_conv.data() + static_cast<size_t>(task.idx) * kGdnConvFloats, lerr);
+                   gdn_conv_base + static_cast<size_t>(task.idx) * kGdnConvFloats, lerr);
       }
       if (task.kind == PackTaskKind::QsaIndexer) {
         const yskn::core::StagedMhspLayer& ml = *qsa_layers[static_cast<size_t>(task.idx)];
-        StagedQsaHost& dst = staged_qsa[static_cast<size_t>(task.idx)];
+        const Q4HydratedQsaSpan& sp = layout.qsa_spans[static_cast<size_t>(task.idx)];
+        uint8_t* const idx_fp8 = (n_pool > 0u) ? (stage_base + sp.idx_fp8_off) : nullptr;
+        float* const idx_sc = (n_pool > 0u) ? reinterpret_cast<float*>(stage_base + sp.idx_sc_off) : nullptr;
         for (size_t g_idx = 0; g_idx < n_pool; ++g_idx) {
           if (!yskn::core::mongrelkv_pack_qwen4_idx_fp8_128(ml.indexer_pooled_keys.data() + g_idx * 128u,
-                                                            dst.idx_fp8.data() + g_idx * 128u, dst.idx_sc[g_idx], lerr)) {
+                                                            idx_fp8 + g_idx * 128u, idx_sc[g_idx], lerr)) {
             return false;
           }
         }
-        return yskn::core::mongrelkv_extract_qwen4_idx_tail(ml.indexer_ring, page.envelope.n_pos, 4u, 128u,
-                                                            dst.tail_k, dst.tail_pos0, dst.tail_len, lerr);
+        std::vector<float> tail_k;
+        int32_t tail_pos0 = 0, tail_len = 0;
+        if (!yskn::core::mongrelkv_extract_qwen4_idx_tail(ml.indexer_ring, page.envelope.n_pos, 4u, 128u,
+                                                          tail_k, tail_pos0, tail_len, lerr)) {
+          return false;
+        }
+        std::memcpy(stage_base + sp.tail_k_off, tail_k.data(), 128u * sizeof(float));
+        int32_t* const tail_meta = reinterpret_cast<int32_t*>(stage_base + sp.tail_meta_off);
+        tail_meta[0] = tail_pos0;
+        tail_meta[1] = tail_len;
+        return true;
       }
-      // PackTaskKind::QsaKvTile: direct row-wise decode + pack (ZERO full-layer FP32 expansion).
+
       const yskn::core::StagedMhspLayer& ml = *qsa_layers[static_cast<size_t>(task.idx)];
-      StagedQsaHost& dst = staged_qsa[static_cast<size_t>(task.idx)];
+      const Q4HydratedQsaSpan& sp = layout.qsa_spans[static_cast<size_t>(task.idx)];
       if (!use_rotg4_) {
+        uint16_t* const k_bf16 = reinterpret_cast<uint16_t*>(stage_base + sp.k_bf16_off);
+        uint16_t* const v_bf16 = reinterpret_cast<uint16_t*>(stage_base + sp.v_bf16_off);
         for (int32_t t = task.t_begin; t < task.t_end; ++t) {
           for (int h = 0; h < 2; ++h) {
             const size_t row_idx = static_cast<size_t>(t) * 2u + static_cast<size_t>(h);
             const size_t dst_off =
                 (static_cast<size_t>(h) * static_cast<size_t>(n_pos) + static_cast<size_t>(t)) * 256u;
             if (!yskn::core::mongrelkv_hybrid_kv_row_to_bf16(ml.k_bytes.data(), hdr.kv_type, row_idx, 256u,
-                                                             dst.k_bf16.data() + dst_off, lerr) ||
+                                                             k_bf16 + dst_off, lerr) ||
                 !yskn::core::mongrelkv_hybrid_kv_row_to_bf16(ml.v_bytes.data(), hdr.kv_type, row_idx, 256u,
-                                                             dst.v_bf16.data() + dst_off, lerr)) {
+                                                             v_bf16 + dst_off, lerr)) {
               return false;
             }
           }
         }
       } else {
+        uint8_t* const kp = stage_base + sp.kp_off;
+        uint8_t* const vp = stage_base + sp.vp_off;
+        uint64_t* const ks = reinterpret_cast<uint64_t*>(stage_base + sp.ks_off);
+        uint64_t* const vs = reinterpret_cast<uint64_t*>(stage_base + sp.vs_off);
+        uint16_t* const ksink = reinterpret_cast<uint16_t*>(stage_base + sp.ksink_off);
+        uint16_t* const vsink = reinterpret_cast<uint16_t*>(stage_base + sp.vsink_off);
+        uint16_t* const kring = reinterpret_cast<uint16_t*>(stage_base + sp.kring_off);
+        uint16_t* const vring = reinterpret_cast<uint16_t*>(stage_base + sp.vring_off);
+        int32_t* const rtag = reinterpret_cast<int32_t*>(stage_base + sp.rtag_off);
+
         float k_row[256];
         float v_row[256];
         for (int32_t t = task.t_begin; t < task.t_end; ++t) {
@@ -6767,25 +7196,25 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
               return false;
             }
             uint16_t* const dst_kbf =
-                need_ring ? (dst.kring.data() + (static_cast<size_t>(h) * Q4RotG4Layer::kRing + static_cast<size_t>(rslot)) * 256u)
-                          : (need_sink ? (dst.ksink.data() + (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u)
+                need_ring ? (kring + (static_cast<size_t>(h) * Q4RotG4Layer::kRing + static_cast<size_t>(rslot)) * 256u)
+                          : (need_sink ? (ksink + (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u)
                                        : nullptr);
             uint16_t* const dst_vbf =
-                need_ring ? (dst.vring.data() + (static_cast<size_t>(h) * Q4RotG4Layer::kRing + static_cast<size_t>(rslot)) * 256u)
-                          : (need_sink ? (dst.vsink.data() + (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u)
+                need_ring ? (vring + (static_cast<size_t>(h) * Q4RotG4Layer::kRing + static_cast<size_t>(rslot)) * 256u)
+                          : (need_sink ? (vsink + (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u)
                                        : nullptr);
-            if (!yskn::core::mongrelkv_pack_qwen4_rotg4_256_inplace(k_row, dst.kp.data() + ht * 128u, dst.ks[ht],
+            if (!yskn::core::mongrelkv_pack_qwen4_rotg4_256_inplace(k_row, kp + ht * 128u, ks[ht],
                                                                     dst_kbf, /*already_finite=*/true, lerr) ||
-                !yskn::core::mongrelkv_pack_qwen4_rotg4_256_inplace(v_row, dst.vp.data() + ht * 128u, dst.vs[ht],
+                !yskn::core::mongrelkv_pack_qwen4_rotg4_256_inplace(v_row, vp + ht * 128u, vs[ht],
                                                                     dst_vbf, /*already_finite=*/true, lerr)) {
               return false;
             }
             if (need_sink && need_ring) {
               const size_t s_off = (static_cast<size_t>(h) * Q4RotG4Layer::kSinks + static_cast<size_t>(t)) * 256u;
-              std::memcpy(dst.ksink.data() + s_off, dst_kbf, 256u * sizeof(uint16_t));
-              std::memcpy(dst.vsink.data() + s_off, dst_vbf, 256u * sizeof(uint16_t));
+              std::memcpy(ksink + s_off, dst_kbf, 256u * sizeof(uint16_t));
+              std::memcpy(vsink + s_off, dst_vbf, 256u * sizeof(uint16_t));
             }
-            if (need_ring && h == 0) dst.rtag[static_cast<size_t>(rslot)] = t + 1;
+            if (need_ring && h == 0) rtag[static_cast<size_t>(rslot)] = t + 1;
           }
         }
       }
@@ -6828,105 +7257,8 @@ void EngineQwen4::inject_mongrel_kv(const yskn::core::StagedMongrelKv& staged, i
     if (failed.load(std::memory_order_acquire)) throw std::runtime_error(first_err);
   }
 
-  // Phase 2: Atomic GPU commit (reserve KV, sync streams, upload GDN/PLE/QSA/Indexer, reset DFlash2/Hybrid/Logits).
-  reserve_kv(n_pos);
-  ck(cudaStreamSynchronize(st_ple_), "inject_mongrel_kv sync ple");
-  ck(cudaStreamSynchronize(st_), "inject_mongrel_kv sync");
-  ple_stage_busy_ = false;
-  frontier_logits_.invalidate();
-  staged_verify_active_ = false;
-  staged_verify_M_ = 0;
-  staged_verify_pos0_ = 0;
-
-  cudaError_t ce = cudaSuccess;
-  auto h2d = [&](void* dst_dev, const void* src_host, size_t bytes) {
-    if (ce == cudaSuccess && dst_dev && src_host && bytes > 0u) {
-      ce = cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, st_);
-    }
-  };
-  auto dev_zero = [&](void* dst_dev, size_t bytes) {
-    if (ce == cudaSuccess && dst_dev && bytes > 0u) {
-      ce = cudaMemsetAsync(dst_dev, 0, bytes, st_);
-    }
-  };
-
-  if (n_gdn_base_ > 0) {
-    h2d(d_gdn_S_pool_, staged_gdn_s.data(), staged_gdn_s.size() * sizeof(float));
-    h2d(d_gdn_conv_pool_, staged_gdn_conv.data(), staged_gdn_conv.size() * sizeof(float));
-  }
-  if (!staged_ple_conv.empty() && ple_layer_idx_ >= 0 && layers_[ple_layer_idx_].ple_conv_st != nullptr) {
-    h2d(layers_[ple_layer_idx_].ple_conv_st, staged_ple_conv.data(), staged_ple_conv.size() * sizeof(float));
-  }
-  h2d(d_ple_ctx2_, ple_ctx2_new, sizeof(ple_ctx2_new));
-
-  for (auto& lw : layers_) {
-    if (!lw.is_qsa) continue;
-    if (lw.qsa_idx < 0 || lw.qsa_idx >= n_qsa_base_) {
-      throw std::runtime_error("mongrelkv: invalid Qwen4 QSA layer slot index");
-    }
-    const StagedQsaHost& src = staged_qsa[static_cast<size_t>(lw.qsa_idx)];
-    if (!use_rotg4_) {
-      for (int h = 0; h < 2; ++h) {
-        const size_t dst_off = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_) * 256u;
-        const size_t src_off = static_cast<size_t>(h) * static_cast<size_t>(n_pos) * 256u;
-        h2d(lw.k_bf16 + dst_off, src.k_bf16.data() + src_off, static_cast<size_t>(n_pos) * 256u * sizeof(uint16_t));
-        h2d(lw.v_bf16 + dst_off, src.v_bf16.data() + src_off, static_cast<size_t>(n_pos) * 256u * sizeof(uint16_t));
-      }
-    } else {
-      for (int h = 0; h < 2; ++h) {
-        const size_t dst_row = static_cast<size_t>(h) * static_cast<size_t>(max_ctx_);
-        const size_t src_row = static_cast<size_t>(h) * static_cast<size_t>(n_pos);
-        h2d(lw.rotg4.kp + dst_row * 128u, src.kp.data() + src_row * 128u, static_cast<size_t>(n_pos) * 128u);
-        h2d(lw.rotg4.vp + dst_row * 128u, src.vp.data() + src_row * 128u, static_cast<size_t>(n_pos) * 128u);
-        h2d(lw.rotg4.ks + dst_row, src.ks.data() + src_row, static_cast<size_t>(n_pos) * sizeof(uint64_t));
-        h2d(lw.rotg4.vs + dst_row, src.vs.data() + src_row, static_cast<size_t>(n_pos) * sizeof(uint64_t));
-      }
-      h2d(lw.rotg4.ksink, src.ksink.data(), src.ksink.size() * sizeof(uint16_t));
-      h2d(lw.rotg4.vsink, src.vsink.data(), src.vsink.size() * sizeof(uint16_t));
-      h2d(lw.rotg4.kring, src.kring.data(), src.kring.size() * sizeof(uint16_t));
-      h2d(lw.rotg4.vring, src.vring.data(), src.vring.size() * sizeof(uint16_t));
-      h2d(lw.rotg4.rtag, src.rtag.data(), src.rtag.size() * sizeof(int32_t));
-    }
-    if (n_pool > 0u) {
-      h2d(lw.idx_kp_fp8, src.idx_fp8.data(), src.idx_fp8.size());
-      h2d(lw.idx_kp_sc, src.idx_sc.data(), src.idx_sc.size() * sizeof(float));
-    }
-    h2d(lw.idx_tail_k, src.tail_k.data(), 128u * sizeof(float));
-    h2d(lw.idx_tail_pos0, &src.tail_pos0, sizeof(int32_t));
-    h2d(lw.idx_tail_len, &src.tail_len, sizeof(int32_t));
-  }
-
-  // Speculative/MTP/DFlash2 rollback safety: wipe drafter KV rings so stale prior-tenant draft state cannot leak.
-  if (dflash_) {
-    for (int l = 0; l < Q4DFlash2::kLayers; ++l) {
-      dev_zero(dflash_->ring_k(l), Q4DFlash2::kRingBytes);
-      dev_zero(dflash_->ring_v(l), Q4DFlash2::kRingBytes);
-    }
-  }
-  const cudaError_t se = cudaStreamSynchronize(st_);
-  if (ce == cudaSuccess) ce = se;
-  if (ce == cudaSuccess) ce = cudaGetLastError();
-  if (ce != cudaSuccess) {
-    try { reset(); } catch (...) {}
-    throw std::runtime_error(std::string("mongrelkv: CUDA upload failed (engine reset): ") + cudaGetErrorString(ce));
-  }
-
-  pos_ = n_pos;
-  rope_delta_ = 0;
-  ple_ctx2_h_[0] = ple_ctx2_new[0];
-  ple_ctx2_h_[1] = ple_ctx2_new[1];
-  if (dflash_) dflash_->set_kv_pos(0);
-  hybrid_.reset();
-  invalidate_checkpoints();
-  reset_token_history(0);
-  if (!page.tok_hist.empty()) {
-    append_committed_tokens(page.tok_hist.data(), static_cast<int>(page.tok_hist.size()));
-    if (hybrid_.enabled()) {
-      hybrid_.append_tokens(page.tok_hist.data(), static_cast<int>(page.tok_hist.size()));
-    }
-  }
-  trim_kv();
-  if (out_n_tokens) *out_n_tokens = n_pos;
+  // Phase 2: Transactional atomic GPU commit with F2 rollback guard, pinned/cached transfer, and stream-scoped sync.
+  commit_q4_hydrated(stage_base, /*src_is_device=*/false, stage_is_pinned, layout, cache_key, out_n_tokens);
 }
 
 }  // namespace yskn_q4

@@ -18,9 +18,11 @@
 #include <ctime>
 #include <exception>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -1449,11 +1451,33 @@ bool stage_decoded_wire(const uint8_t* raw, size_t raw_len, int64_t pos_offset, 
       out.mkkv.has_raw_wire = false;
       out.mkkv.wire_validated_finite = false;
     } else if (borrow_wire) {
-      // Zero-copy view into caller-pinned wire buffer; EngineGemma4 Phase 1 validates every element in parallel.
+      // Zero-copy view into caller-pinned wire buffer.
+      // For scope_id == 8 (parsed without mk_mkkv_parse), validate raw wire finiteness/canonicality eagerly
+      // so scope_id == 8 matches mk_mkkv_parse's fail-closed guarantees identically.
+      if (page.scope == static_cast<mk_mkkv_scope_t>(8)) {
+        const bool ok = parallel_for_tasks(
+            page.n_layers,
+            [&](size_t i, std::string& lerr) -> bool {
+              const mk_mkkv_layer_view_t& lv = page.layers[i];
+              if (!validate_mkkv_slice_raw(lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len, lv.quant,
+                                           layer_elems[i], lerr)) {
+                return false;
+              }
+              if (!validate_mkkv_slice_raw(lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len, lv.quant,
+                                           layer_elems[i], lerr)) {
+                return false;
+              }
+              return true;
+            },
+            err);
+        if (!ok) return false;
+        out.mkkv.wire_validated_finite = true;
+      } else {
+        out.mkkv.wire_validated_finite = false;
+      }
       out.mkkv.borrowed_wire_ptr = raw;
       out.mkkv.borrowed_wire_len = raw_len;
       out.mkkv.has_raw_wire = true;
-      out.mkkv.wire_validated_finite = false;
       out.mkkv.f32_validated_finite = false;
     } else {
       // Standalone wire staging: validate finiteness/canonicality directly on raw bytes without 256 MiB FP32 expansion.
@@ -1933,6 +1957,167 @@ bool mongrelkv_stage_wire_for_inject(const uint8_t* raw, size_t raw_len, int64_t
                             /*borrow_wire=*/true, out, err);
 }
 
+struct MongrelKvHostCache {
+  struct DigestEntry {
+    std::string key;
+    std::optional<MongrelKvManifest> manifest;
+    size_t bytes = 0u;
+  };
+  struct ImmutableEntry {
+    std::string key;
+    std::vector<uint8_t> raw;
+    uint32_t crc32 = 0u;
+    std::string page_sha256_hex;
+    std::optional<MongrelKvManifest> manifest;
+    size_t bytes = 0u;
+  };
+
+  std::mutex mu;
+  uint64_t generation = 0u;
+
+  bool has_cached_hmac = false;
+  std::string cached_hmac_path;
+  std::string cached_hmac_key;
+
+  bool has_cached_bf = false;
+  std::string cached_bf_path;
+  MongrelKvBaseFingerprint cached_bf{};
+
+  std::list<DigestEntry> digest_lru;
+  std::unordered_map<std::string, std::list<DigestEntry>::iterator> digest_map;
+  size_t digest_bytes = 0u;
+
+  std::list<ImmutableEntry> immutable_lru;
+  std::unordered_map<std::string, std::list<ImmutableEntry>::iterator> immutable_map;
+  size_t immutable_bytes = 0u;
+
+  MongrelKvCacheStats stats{};
+
+  ~MongrelKvHostCache() {
+    if (!cached_hmac_key.empty()) {
+      secure_zero(&cached_hmac_key[0], cached_hmac_key.size());
+      cached_hmac_key.clear();
+    }
+  }
+
+  void invalidate() {
+    std::lock_guard<std::mutex> lk(mu);
+    ++generation;
+    if (!cached_hmac_key.empty()) {
+      secure_zero(&cached_hmac_key[0], cached_hmac_key.size());
+      cached_hmac_key.clear();
+    }
+    has_cached_hmac = false;
+    cached_hmac_path.clear();
+    has_cached_bf = false;
+    cached_bf_path.clear();
+    cached_bf = {};
+    digest_map.clear();
+    digest_lru.clear();
+    digest_bytes = 0u;
+    immutable_map.clear();
+    immutable_lru.clear();
+    immutable_bytes = 0u;
+  }
+
+  void put_digest_locked(const std::string& key, const std::optional<MongrelKvManifest>& mf,
+                         size_t max_entries, size_t max_bytes) {
+    const auto it = digest_map.find(key);
+    if (it != digest_map.end()) {
+      digest_bytes -= it->second->bytes;
+      digest_lru.erase(it->second);
+      digest_map.erase(it);
+    }
+    const size_t entry_bytes = key.size() + 512u;
+    if (max_entries == 0u || max_bytes == 0u || entry_bytes > max_bytes) return;
+    while (!digest_lru.empty() && (digest_lru.size() >= max_entries || digest_bytes + entry_bytes > max_bytes)) {
+      const auto& back = digest_lru.back();
+      digest_bytes -= back.bytes;
+      digest_map.erase(back.key);
+      digest_lru.pop_back();
+    }
+    digest_lru.push_front(DigestEntry{key, mf, entry_bytes});
+    digest_map[key] = digest_lru.begin();
+    digest_bytes += entry_bytes;
+  }
+
+  void put_immutable_locked(const std::string& key, const std::vector<uint8_t>& raw, uint32_t crc32,
+                            const std::string& page_sha, const std::optional<MongrelKvManifest>& mf,
+                            size_t max_entries, size_t max_bytes) {
+    const auto it = immutable_map.find(key);
+    if (it != immutable_map.end()) {
+      immutable_bytes -= it->second->bytes;
+      immutable_lru.erase(it->second);
+      immutable_map.erase(it);
+    }
+    const size_t entry_bytes = key.size() + raw.size() + 512u;
+    if (max_entries == 0u || max_bytes == 0u || entry_bytes > max_bytes) return;
+    while (!immutable_lru.empty() &&
+           (immutable_lru.size() >= max_entries || immutable_bytes + entry_bytes > max_bytes)) {
+      const auto& back = immutable_lru.back();
+      immutable_bytes -= back.bytes;
+      immutable_map.erase(back.key);
+      immutable_lru.pop_back();
+    }
+    immutable_lru.push_front(ImmutableEntry{key, raw, crc32, page_sha, mf, entry_bytes});
+    immutable_map[key] = immutable_lru.begin();
+    immutable_bytes += entry_bytes;
+  }
+};
+
+void MongrelKvConfig::invalidate_caches() const {
+  if (host_cache) host_cache->invalidate();
+}
+
+bool mongrelkv_host_cache_stats(const MongrelKvConfig& cfg, MongrelKvCacheStats& out) noexcept {
+  out = {};
+  if (!cfg.host_cache) return true;
+  std::lock_guard<std::mutex> lk(cfg.host_cache->mu);
+  out = cfg.host_cache->stats;
+  out.digest_entries = cfg.host_cache->digest_lru.size();
+  out.digest_bytes = cfg.host_cache->digest_bytes;
+  out.immutable_entries = cfg.host_cache->immutable_lru.size();
+  out.immutable_bytes = cfg.host_cache->immutable_bytes;
+  return true;
+}
+
+namespace {
+
+std::string sha256_hex_bytes(const uint8_t* data, size_t len) {
+  uint8_t dig[MK_SHA256_BYTES];
+  mongrelkv_sha256(data, len, dig);
+  char hex[MK_SHA256_HEX_LEN + 1];
+  mk_hex_encode(dig, MK_SHA256_BYTES, hex);
+  return std::string(hex);
+}
+
+std::string compute_policy_digest(const MongrelKvConfig& cfg, const std::string& hmac_key,
+                                  const std::string& eff_vo, const std::optional<bool>& eff_folded) {
+  MongrelKvSha256Ctx ctx;
+  mongrelkv_sha256_init(ctx);
+  auto feed = [&](const std::string& s) {
+    const uint64_t n = static_cast<uint64_t>(s.size());
+    mongrelkv_sha256_update(ctx, reinterpret_cast<const uint8_t*>(&n), sizeof(n));
+    if (!s.empty()) mongrelkv_sha256_update(ctx, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+  };
+  feed("mongrelkv:policy_v1");
+  feed(hmac_key);
+  feed(eff_vo);
+  feed(eff_folded.has_value() ? (*eff_folded ? "1" : "0") : "none");
+  feed(cfg.expected_system_prompt_sha256);
+  feed(cfg.require_system_prompt_sha256 ? "1" : "0");
+  feed(cfg.require_base_fingerprint ? "1" : "0");
+  feed(cfg.allow_inline ? "1" : "0");
+  for (const std::string& d : cfg.allowed_dirs) feed(d);
+  uint8_t dig[MK_SHA256_BYTES];
+  mongrelkv_sha256_final(ctx, dig);
+  char hex[MK_SHA256_HEX_LEN + 1];
+  mk_hex_encode(dig, MK_SHA256_BYTES, hex);
+  return std::string(hex);
+}
+
+}  // namespace
+
 bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg, const MongrelKvRequest& req, StagedMongrelKv& out,
                               std::string& err) {
   out = {};
@@ -1954,69 +2139,149 @@ bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg, const MongrelKvRequest
     return false;
   }
 
+  if (!cfg.host_cache) {
+    cfg.host_cache = std::make_shared<MongrelKvHostCache>();
+  }
+  MongrelKvHostCache& cache = *cfg.host_cache;
+
   std::string effective_expected_vo = cfg.expected_vo_basis_sha256;
   std::optional<bool> effective_expected_folded = cfg.expected_is_oscar_rv_folded;
   if (!cfg.base_fingerprint_file.empty()) {
-    std::vector<uint8_t> bf_bytes;
-    std::string bf_dir, bf_name;
-    split_parent_and_name(cfg.base_fingerprint_file, bf_dir, bf_name);
-    const std::vector<std::string> bf_roots = bf_dir.empty() ? cfg.allowed_dirs : std::vector<std::string>{bf_dir};
-    if (!mongrelkv_read_confined_multi(bf_roots, bf_name, kMongrelKvMaxManifestBytes, bf_bytes, err)) return false;
-    MongrelKvBaseFingerprint bf;
-    if (!mongrelkv_parse_base_fingerprint_json(std::string(bf_bytes.begin(), bf_bytes.end()), bf, err)) return false;
-    effective_expected_vo = bf.vo_basis_sha256;
-    effective_expected_folded = bf.is_oscar_rv_folded;
+    bool hit_bf = false;
+    {
+      std::lock_guard<std::mutex> lk(cache.mu);
+      if (cache.has_cached_bf && cache.cached_bf_path == cfg.base_fingerprint_file) {
+        effective_expected_vo = cache.cached_bf.vo_basis_sha256;
+        effective_expected_folded = cache.cached_bf.is_oscar_rv_folded;
+        hit_bf = true;
+      }
+    }
+    if (!hit_bf) {
+      std::vector<uint8_t> bf_bytes;
+      std::string bf_dir, bf_name;
+      split_parent_and_name(cfg.base_fingerprint_file, bf_dir, bf_name);
+      const std::vector<std::string> bf_roots = bf_dir.empty() ? cfg.allowed_dirs : std::vector<std::string>{bf_dir};
+      if (!mongrelkv_read_confined_multi(bf_roots, bf_name, kMongrelKvMaxManifestBytes, bf_bytes, err)) return false;
+      MongrelKvBaseFingerprint bf;
+      if (!mongrelkv_parse_base_fingerprint_json(std::string(bf_bytes.begin(), bf_bytes.end()), bf, err)) return false;
+      effective_expected_vo = bf.vo_basis_sha256;
+      effective_expected_folded = bf.is_oscar_rv_folded;
+      std::lock_guard<std::mutex> lk(cache.mu);
+      cache.cached_bf_path = cfg.base_fingerprint_file;
+      cache.cached_bf = bf;
+      cache.has_cached_bf = true;
+      ++cache.stats.base_fp_loads;
+    }
   }
 
   std::string hmac_key = cfg.hmac_key_raw;
   if (!cfg.hmac_key_file.empty()) {
-    if (!read_hmac_key_file_strict(cfg.hmac_key_file, hmac_key, err)) return false;
+    bool hit_hmac = false;
+    {
+      std::lock_guard<std::mutex> lk(cache.mu);
+      if (cache.has_cached_hmac && cache.cached_hmac_path == cfg.hmac_key_file) {
+        hmac_key = cache.cached_hmac_key;
+        hit_hmac = true;
+      }
+    }
+    if (!hit_hmac) {
+      if (!read_hmac_key_file_strict(cfg.hmac_key_file, hmac_key, err)) return false;
+      std::lock_guard<std::mutex> lk(cache.mu);
+      if (!cache.cached_hmac_key.empty()) {
+        secure_zero(&cache.cached_hmac_key[0], cache.cached_hmac_key.size());
+      }
+      cache.cached_hmac_path = cfg.hmac_key_file;
+      cache.cached_hmac_key = hmac_key;
+      cache.has_cached_hmac = true;
+      ++cache.stats.hmac_loads;
+    }
   }
+
+  struct ScopedHmacWipe {
+    std::string& key;
+    ~ScopedHmacWipe() {
+      if (!key.empty()) {
+        secure_zero(&key[0], key.size());
+        key.clear();
+      }
+    }
+  } hmac_wipe{hmac_key};
+
+  const std::string policy_digest = compute_policy_digest(cfg, hmac_key, effective_expected_vo, effective_expected_folded);
+  const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
 
   std::vector<uint8_t> raw;
   std::vector<uint8_t> manifest_bytes;
   std::vector<uint8_t> sidecar_raw;
   bool has_sidecar_raw = false;
+  bool served_from_immutable_cache = false;
+  std::string imm_key;
+  uint64_t imm_gen = 0u;
+  std::string pending_digest_key;
+
   if (!req.page_path.empty()) {
     if (cfg.allowed_dirs.empty()) {
       err = "mongrelkv: disk page loading is disabled (--enable-mongrel-kv-dir required)";
       return false;
     }
-    if (has_nul(req.page_path)) {
+    if (has_nul(req.page_path) || has_nul(req.manifest_path)) {
       err = "mongrelkv: invalid empty or NUL-containing path";
       return false;
     }
-    bool found = false;
-    mk_status_t last_st = MK_ERR_IO;
-    for (const std::string& dir : cfg.allowed_dirs) {
-      if (dir.empty()) continue;
-      mk_confined_bundle_t bundle{};
-      const mk_status_t bst = mk_read_confined_bundle(dir.c_str(), req.page_path.c_str(), kMongrelKvMaxPageBytes, &bundle);
-      if (bst == MK_OK) {
-        struct BundleGuard {
-          mk_confined_bundle_t* b;
-          ~BundleGuard() { mk_confined_bundle_free(b); }
-        } bguard{&bundle};
-        raw.assign(bundle.page_bytes, bundle.page_bytes + bundle.page_len);
-        if (bundle.has_manifest && bundle.manifest_json) {
-          manifest_bytes.assign(bundle.manifest_json, bundle.manifest_json + bundle.manifest_len);
-        }
-        if (bundle.has_raw && bundle.raw_bytes) {
-          sidecar_raw.assign(bundle.raw_bytes, bundle.raw_bytes + bundle.raw_len);
-          has_sidecar_raw = true;
-        }
-        found = true;
-        break;
+
+    if (cfg.immutable_page_cache && cfg.immutable_cache_max_entries > 0u && cfg.immutable_cache_max_bytes > 0u) {
+      std::lock_guard<std::mutex> lk(cache.mu);
+      imm_gen = cache.generation;
+      imm_key = req.tenant_id + "\x1f" + req.page_path + "\x1f" + req.manifest_path + "\x1f" + policy_digest + "\x1f" +
+                std::to_string(imm_gen);
+      const auto it = cache.immutable_map.find(imm_key);
+      if (it != cache.immutable_map.end()) {
+        cache.immutable_lru.splice(cache.immutable_lru.begin(), cache.immutable_lru, it->second);
+        raw = it->second->raw;
+        out.crc32 = it->second->crc32;
+        out.page_sha256_hex = it->second->page_sha256_hex;
+        out.manifest = it->second->manifest;
+        out.pos_offset = req.pos_offset;
+        ++cache.stats.immutable_hits;
+        served_from_immutable_cache = true;
+      } else {
+        ++cache.stats.immutable_misses;
       }
-      if (bst == MK_ERR_SECURITY || bst == MK_ERR_SIZE_LIMIT || bst == MK_ERR_INVALID_ARG) {
-        err = std::string("mongrelkv: confined bundle rejected (") + mk_status_str(bst) + ")";
+    }
+
+    if (!served_from_immutable_cache) {
+      bool found = false;
+      mk_status_t last_st = MK_ERR_IO;
+      for (const std::string& dir : cfg.allowed_dirs) {
+        if (dir.empty()) continue;
+        mk_confined_bundle_t bundle{};
+        const mk_status_t bst = mk_read_confined_bundle(dir.c_str(), req.page_path.c_str(), kMongrelKvMaxPageBytes, &bundle);
+        if (bst == MK_OK) {
+          struct BundleGuard {
+            mk_confined_bundle_t* b;
+            ~BundleGuard() { mk_confined_bundle_free(b); }
+          } bguard{&bundle};
+          raw.assign(bundle.page_bytes, bundle.page_bytes + bundle.page_len);
+          if (bundle.has_manifest && bundle.manifest_json) {
+            manifest_bytes.assign(bundle.manifest_json, bundle.manifest_json + bundle.manifest_len);
+          }
+          if (bundle.has_raw && bundle.raw_bytes) {
+            sidecar_raw.assign(bundle.raw_bytes, bundle.raw_bytes + bundle.raw_len);
+            has_sidecar_raw = true;
+          }
+          found = true;
+          break;
+        }
+        if (bst == MK_ERR_SECURITY || bst == MK_ERR_SIZE_LIMIT || bst == MK_ERR_INVALID_ARG) {
+          err = std::string("mongrelkv: confined bundle rejected (") + mk_status_str(bst) + ")";
+          return false;
+        }
+        last_st = bst;
+      }
+      if (!found) {
+        err = std::string("mongrelkv: page not found in allowlisted directories (") + mk_status_str(last_st) + ")";
         return false;
       }
-      last_st = bst;
-    }
-    if (!found) {
-      err = std::string("mongrelkv: page not found in allowlisted directories (") + mk_status_str(last_st) + ")";
-      return false;
     }
   } else {
     if (!cfg.allow_inline) {
@@ -2026,14 +2291,12 @@ bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg, const MongrelKvRequest
     if (!mongrelkv_decode_base64(req.inline_b64, cfg.max_inline_bytes, raw, err)) return false;
   }
 
-  // Compute fast hardware-accelerated CRC32 & SHA-256 ONCE on raw page bytes.
-  out.crc32 = mongrelkv_crc32(raw.data(), raw.size());
-  uint8_t sha_dig[MK_SHA256_BYTES];
-  mongrelkv_sha256(raw.data(), raw.size(), sha_dig);
-  char sha_hex[MK_SHA256_HEX_LEN + 1];
-  mk_hex_encode(sha_dig, MK_SHA256_BYTES, sha_hex);
-  out.page_sha256_hex = sha_hex;
-  out.pos_offset = req.pos_offset;
+  if (!served_from_immutable_cache) {
+    // Compute fast hardware-accelerated CRC32 & SHA-256 ONCE on raw page bytes.
+    out.crc32 = mongrelkv_crc32(raw.data(), raw.size());
+    out.page_sha256_hex = sha256_hex_bytes(raw.data(), raw.size());
+    out.pos_offset = req.pos_offset;
+  }
 
   if (req.expected_crc32.has_value() && out.crc32 != *req.expected_crc32) {
     err = "mongrelkv: CRC32 mismatch";
@@ -2048,35 +2311,80 @@ bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg, const MongrelKvRequest
     }
   }
 
-  if (!req.manifest_path.empty()) {
-    manifest_bytes.clear();
-    if (!mongrelkv_read_confined_multi(cfg.allowed_dirs, req.manifest_path, kMongrelKvMaxManifestBytes, manifest_bytes,
-                                       err)) {
-      return false;
+  if (!served_from_immutable_cache) {
+    if (!req.manifest_path.empty()) {
+      manifest_bytes.clear();
+      if (!mongrelkv_read_confined_multi(cfg.allowed_dirs, req.manifest_path, kMongrelKvMaxManifestBytes,
+                                         manifest_bytes, err)) {
+        return false;
+      }
+    }
+
+    const bool use_digest_cache = (cfg.digest_cache_max_entries > 0u && cfg.digest_cache_max_bytes > 0u);
+    std::string digest_key;
+    bool digest_hit = false;
+    if (use_digest_cache) {
+      const std::string mf_sha = manifest_bytes.empty()
+                                     ? std::string()
+                                     : sha256_hex_bytes(manifest_bytes.data(), manifest_bytes.size());
+      const std::string raw_sha = has_sidecar_raw
+                                      ? sha256_hex_bytes(sidecar_raw.data(), sidecar_raw.size())
+                                      : std::string();
+      digest_key = out.page_sha256_hex + ":" + std::to_string(out.crc32) + ":" + mf_sha + ":" +
+                   (has_sidecar_raw ? "1:" : "0:") + raw_sha + ":" + policy_digest;
+      std::lock_guard<std::mutex> lk(cache.mu);
+      const auto it = cache.digest_map.find(digest_key);
+      if (it != cache.digest_map.end()) {
+        cache.digest_lru.splice(cache.digest_lru.begin(), cache.digest_lru, it->second);
+        out.manifest = it->second->manifest;
+        ++cache.stats.digest_hits;
+        digest_hit = true;
+      } else {
+        ++cache.stats.digest_misses;
+      }
+    }
+
+    if (!digest_hit) {
+      if (!manifest_bytes.empty()) {
+        const mk_format_t det_fmt = mk_detect_format(raw.data(), raw.size());
+        const bool is_hybrid = (det_fmt == MK_FORMAT_MHSP || det_fmt == MK_FORMAT_CHSP);
+        mk_manifest_t parsed_mf{};
+        const mk_status_t bst = verify_manifest_bundle_fast(
+            raw.data(), raw.size(), manifest_bytes.data(), manifest_bytes.size(),
+            has_sidecar_raw ? sidecar_raw.data() : nullptr, has_sidecar_raw ? sidecar_raw.size() : 0u,
+            has_sidecar_raw,
+            hmac_key.empty() ? nullptr : reinterpret_cast<const uint8_t*>(hmac_key.data()),
+            hmac_key.size(), is_hybrid, now_ts, parsed_mf);
+        if (bst != MK_OK) {
+          err = std::string("mongrelkv: manifest bundle verification failed (") + mk_status_str(bst) + ")";
+          return false;
+        }
+        struct MfGuard {
+          mk_manifest_t* p;
+          ~MfGuard() { mk_manifest_free(p); }
+        } mf_guard{&parsed_mf};
+        MongrelKvManifest mf;
+        if (!convert_mk_manifest(parsed_mf, mf, err)) return false;
+        out.manifest = std::move(mf);
+      } else if (!hmac_key.empty()) {
+        err = "mongrelkv: HMAC verification configured but sidecar manifest is missing";
+        return false;
+      }
+
+      if (use_digest_cache) {
+        pending_digest_key = digest_key;
+      }
     }
   }
 
-  if (!manifest_bytes.empty()) {
-    const mk_format_t det_fmt = mk_detect_format(raw.data(), raw.size());
-    const bool is_hybrid = (det_fmt == MK_FORMAT_MHSP || det_fmt == MK_FORMAT_CHSP);
-    mk_manifest_t parsed_mf{};
-    const mk_status_t bst = verify_manifest_bundle_fast(
-        raw.data(), raw.size(), manifest_bytes.data(), manifest_bytes.size(),
-        has_sidecar_raw ? sidecar_raw.data() : nullptr, has_sidecar_raw ? sidecar_raw.size() : 0u,
-        has_sidecar_raw,
-        hmac_key.empty() ? nullptr : reinterpret_cast<const uint8_t*>(hmac_key.data()),
-        hmac_key.size(), is_hybrid, static_cast<int64_t>(std::time(nullptr)), parsed_mf);
-    if (bst != MK_OK) {
-      err = std::string("mongrelkv: manifest bundle verification failed (") + mk_status_str(bst) + ")";
+  // Re-enforce manifest temporal validity and HMAC requirement on EVERY request (including cache hits).
+  if (out.manifest.has_value()) {
+    const int64_t vf = out.manifest->valid_from_ts.value_or(0);
+    const int64_t vt = out.manifest->valid_to_ts.value_or(0);
+    if (now_ts < vf || (vt > 0 && now_ts > vt)) {
+      err = "mongrelkv: manifest validity window expired or not yet valid";
       return false;
     }
-    struct MfGuard {
-      mk_manifest_t* p;
-      ~MfGuard() { mk_manifest_free(p); }
-    } mf_guard{&parsed_mf};
-    MongrelKvManifest mf;
-    if (!convert_mk_manifest(parsed_mf, mf, err)) return false;
-    out.manifest = std::move(mf);
   } else if (!hmac_key.empty()) {
     err = "mongrelkv: HMAC verification configured but sidecar manifest is missing";
     return false;
@@ -2132,6 +2440,19 @@ bool mongrelkv_load_and_stage(const MongrelKvConfig& cfg, const MongrelKvRequest
   if (!stage_decoded_wire(raw.data(), raw.size(), req.pos_offset, origin, &req, /*expand_mkkv_f32=*/true,
                           /*borrow_wire=*/false, out, err)) {
     return false;
+  }
+
+  // Only cache entries after full wire + provenance verification succeeds (never cache rejected/corrupt/CHSP pages).
+  if (!pending_digest_key.empty() || (!served_from_immutable_cache && !imm_key.empty())) {
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (!pending_digest_key.empty()) {
+      cache.put_digest_locked(pending_digest_key, out.manifest, cfg.digest_cache_max_entries,
+                              cfg.digest_cache_max_bytes);
+    }
+    if (!served_from_immutable_cache && !imm_key.empty() && cache.generation == imm_gen) {
+      cache.put_immutable_locked(imm_key, raw, out.crc32, out.page_sha256_hex, out.manifest,
+                                 cfg.immutable_cache_max_entries, cfg.immutable_cache_max_bytes);
+    }
   }
 
   const std::string salt_sys = !req.expected_system_prompt_sha256.empty()

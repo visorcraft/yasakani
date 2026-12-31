@@ -196,6 +196,15 @@ else()
   # build/bin/libyskn.so is one of the places the Python package looks, so --dll is not needed.
   set_target_properties(yskn PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
   target_link_libraries(yskn PRIVATE CUDA::cudart)
+
+  add_executable(test_mongrelkv_gpu EXCLUDE_FROM_ALL
+    src/tests/test_mongrelkv_gpu.cu
+    src/gemma4_kernels.cu
+  )
+  target_include_directories(test_mongrelkv_gpu PRIVATE src include third_party)
+  target_compile_definitions(test_mongrelkv_gpu PRIVATE KVX_ROTG4=1 NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(test_mongrelkv_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3;--fmad=false>)
+  target_link_libraries(test_mongrelkv_gpu PRIVATE mongrelkv_core CUDA::cudart)
 endif()
 
 # Qwen4-35B-A3B MoE engine library (`yskn_qwen4.dll` / `libyskn_qwen4.so`) + native Vision Tower (`q4_vision.cu`).

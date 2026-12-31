@@ -1274,6 +1274,246 @@ void test_scope_8_generic_global_30l_60l_e2b() {
     CHECK(!mongrelkv_stage_wire_bytes(bad.data(), bad.size(), 0, 0, bad_out, err),
           "invalid scope_id=8 page must fail closed");
   }
+
+  // Mixed-quant v2 scope_id=8 (BF16 + INT8_G32 + INT4_G32 in a single generic_global page) + zero-copy staging & negative check
+  {
+    auto w16 = [](std::vector<uint8_t>& b, uint16_t v) {
+      b.push_back(static_cast<uint8_t>(v & 0xFFu));
+      b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    };
+    auto w32 = [](std::vector<uint8_t>& b, uint32_t v) {
+      b.push_back(static_cast<uint8_t>(v & 0xFFu));
+      b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+      b.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+      b.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    };
+    const uint16_t lids[3] = {5u, 17u, 29u};
+    const uint8_t qids[3] = {1u, 2u, 3u};  // BF16, INT8_G32, INT4_G32
+    const uint32_t n_tok = 2u, n_kv = 2u, hd = 64u;
+    const uint32_t n_el = n_tok * n_kv * hd;
+    std::vector<uint8_t> mixed;
+    mixed.insert(mixed.end(), {'M', 'K', 'K', 'V'});
+    w16(mixed, 2u);
+    mixed.push_back(8u);
+    mixed.push_back(0xFFu);
+    w16(mixed, 0u);
+    w16(mixed, n_kv);
+    w32(mixed, n_tok);
+    w16(mixed, 3u);
+    w16(mixed, 0u);
+    size_t i8_k_off = 0u;
+    for (int i = 0; i < 3; ++i) {
+      const uint8_t q = qids[i];
+      const uint32_t dlen = (q == 1u) ? (n_el * 2u) : (q == 2u ? n_el : (n_el / 2u));
+      const uint32_t slen = (q == 1u) ? 0u : ((n_el / 32u) * 2u);
+      w16(mixed, lids[i]);
+      w16(mixed, hd);
+      mixed.push_back(q);
+      mixed.push_back(q == 1u ? 0u : 32u);
+      mixed.push_back(0u);
+      mixed.push_back(0u);
+      w32(mixed, dlen);
+      w32(mixed, dlen);
+      w32(mixed, slen);
+      w32(mixed, slen);
+      if (q == 2u) i8_k_off = mixed.size();
+      if (q == 1u) {
+        for (uint32_t j = 0; j < dlen * 2u; j += 2u) {
+          mixed.push_back(0x80u);
+          mixed.push_back(0x3Eu);
+        }
+      } else {
+        mixed.insert(mixed.end(), dlen * 2u, 0x11u);
+        for (uint32_t j = 0; j < slen * 2u; j += 2u) {
+          mixed.push_back(0x00u);
+          mixed.push_back(0x38u);
+        }
+      }
+    }
+    StagedMongrelKv st;
+    CHECK(mongrelkv_stage_wire_for_inject(mixed.data(), mixed.size(), 8, 0, st, err),
+          "mixed-quant scope_id=8 zero-copy staging failed: " + err);
+    CHECK(st.mkkv.layers.size() == 3u && st.mkkv.layers[0].quant == MK_MKKV_QUANT_BF16 &&
+              st.mkkv.layers[1].quant == MK_MKKV_QUANT_INT8_G32 && st.mkkv.layers[2].quant == MK_MKKV_QUANT_INT4_G32 &&
+              st.mkkv.is_sparse_global_only && !st.mkkv.has_local_swa_layers,
+          "mixed-quant scope_id=8 layer quants/flags mismatch");
+    for (size_t li = 0; li < 3u; ++li) {
+      float row[64] = {};
+      CHECK(mongrelkv_dequant_mkkv_row_f32(st.mkkv.raw_wire_base(), st.mkkv.layers[li], false, 0u, row, err),
+            "mixed-quant scope_id=8 row decode failed: " + err);
+      for (float v : row) CHECK(std::isfinite(v), "mixed-quant scope_id=8 decoded non-finite");
+    }
+    // Poison INT8_G32 layer with non-canonical -128 -> must fail closed!
+    mixed[i8_k_off] = 0x80u;
+    StagedMongrelKv st_bad;
+    CHECK(!mongrelkv_stage_wire_for_inject(mixed.data(), mixed.size(), 8, 0, st_bad, err),
+          "mixed-quant scope_id=8 non-canonical -128 must fail closed");
+  }
+}
+
+void test_host_cache_safety_and_toctou(const fs::path& conf_dir) {
+  const fs::path tmp = fs::temp_directory_path() / "yskn_mongrelkv_cache_safety_test";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  std::vector<uint8_t> valid_mkkv;
+  CHECK(read_all_bytes(conf_dir / "positive" / "mkkv_v2_mixed_l23q8_restq4.mkkv", valid_mkkv),
+        "read mkkv_v2_mixed_l23q8_restq4.mkkv for cache test");
+  const std::string key = "cache-test-hmac-secret-key-0123456789";
+  const fs::path key_file = tmp / "hmac.key";
+  write_text(key_file, key + "\n");
+  fs::permissions(key_file, fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read,
+                  fs::perm_options::replace);
+
+  const std::string vo_sha(64, 'a');
+  const fs::path bfp_file = tmp / "bfp.json";
+  write_text(bfp_file,
+             "{\"schema\":\"mindfall.base_vo_fingerprint.v2\",\"vo_basis_sha256\":\"" + vo_sha +
+                 "\",\"is_oscar_rv_folded\":true}");
+
+  const std::vector<uint8_t> raw_side = {'c', 'a', 'c', 'h', 'e', '-', 'r', 'a', 'w'};
+  auto sign_mf = [&](const std::string& page_name, const std::vector<uint8_t>& blob, int64_t vto) {
+    uint8_t cdig[32] = {};
+    CHECK(mk_combined_page_checksum(raw_side.data(), raw_side.size(), blob.data(), blob.size(), cdig) == MK_OK,
+          "combined checksum");
+    std::string base =
+        "{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[1,1],"
+        "\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":1,\"valid_to_ts\":" +
+        std::to_string(vto) + ",\"content_hash\":\"" + sha256_hex(raw_side.data(), raw_side.size()) +
+        "\",\"source_byte_ranges\":[[0,9]],\"tokenizer_fingerprint\":\"tok\",\"token_ids\":[1],"
+        "\"byte_token_map\":[[0,0]],\"embedder_fingerprint\":\"none\",\"representation_kind\":\"mongrel_kv\","
+        "\"model_fingerprint\":\"mod\",\"adapter_fingerprint\":null,\"layer_set\":[5,11,17,23],"
+        "\"shape\":[4,4,2],\"dtype\":\"mixed_v2\",\"quantization\":\"mixed_v2\","
+        "\"position_contract\":\"rope_delta\",\"payload_reference\":\"" + page_name + "\",\"checksum\":\"" +
+        to_hex_lower(cdig, 32u) + "\",\"enable_thinking\":false,"
+        "\"base_fingerprint\":{\"schema\":\"mindfall.base_vo_fingerprint.v2\",\"vo_basis_sha256\":\"" +
+        vo_sha + "\",\"is_oscar_rv_folded\":true}}";
+    mk_manifest_t parsed{};
+    CHECK(mk_manifest_parse(reinterpret_cast<const uint8_t*>(base.data()), base.size(), &parsed) == MK_OK,
+          "parse cache mf");
+    uint8_t* canon = nullptr;
+    size_t canon_len = 0;
+    CHECK(mk_manifest_canonical_signing_json(&parsed, &canon, &canon_len) == MK_OK, "canon cache mf");
+    uint8_t mac[32] = {};
+    CHECK(mk_hmac_sha256(reinterpret_cast<const uint8_t*>(key.data()), key.size(), canon, canon_len, mac) == MK_OK,
+          "sign cache mf");
+    mk_free(canon);
+    mk_manifest_free(&parsed);
+    return base.substr(0, base.size() - 1) + ",\"manifest_hmac_hex\":\"" + to_hex_lower(mac, 32u) + "\"}";
+  };
+
+  const fs::path page_path = tmp / "p1.mkkv";
+  const fs::path raw_path = tmp / "p1.raw";
+  const fs::path mf_path = tmp / "p1.manifest.json";
+  write_all_bytes(page_path, valid_mkkv.data(), valid_mkkv.size());
+  write_all_bytes(raw_path, raw_side.data(), raw_side.size());
+  write_text(mf_path, sign_mf("p1.mkkv", valid_mkkv, 0));
+
+  MongrelKvConfig cfg;
+  cfg.allowed_dirs.push_back(tmp.string());
+  cfg.hmac_key_file = key_file.string();
+  cfg.base_fingerprint_file = bfp_file.string();
+  cfg.digest_cache_max_entries = 2u;
+
+  MongrelKvRequest req;
+  req.page_path = "p1.mkkv";
+  req.expected_crc32 = mongrelkv_crc32(valid_mkkv.data(), valid_mkkv.size());
+  req.expected_sha256_hex = sha256_hex(valid_mkkv.data(), valid_mkkv.size());
+  req.expected_is_oscar_rv_folded = true;
+
+  StagedMongrelKv out;
+  std::string err;
+
+  // 1. Failed 0644 HMAC key load MUST NOT be cached; retry after chmod 0600 succeeds!
+  CHECK(!mongrelkv_load_and_stage(cfg, req, out, err), "0644 HMAC key must fail");
+  fs::permissions(key_file, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
+  CHECK(mongrelkv_load_and_stage(cfg, req, out, err), "0600 HMAC retry must succeed: " + err);
+
+  MongrelKvCacheStats st{};
+  CHECK(mongrelkv_host_cache_stats(cfg, st), "stats available after load");
+  CHECK(st.hmac_loads == 1u && st.base_fp_loads == 1u && st.digest_misses == 1u && st.digest_hits == 0u &&
+            st.immutable_hits == 0u && st.immutable_misses == 0u,
+        "unexpected stats after first load");
+
+  // 2. Second load hits TOCTOU-safe digest cache without re-reading HMAC or base_fingerprint files!
+  CHECK(mongrelkv_load_and_stage(cfg, req, out, err), "second load failed: " + err);
+  CHECK(mongrelkv_host_cache_stats(cfg, st), "stats available");
+  CHECK(st.hmac_loads == 1u && st.base_fp_loads == 1u && st.digest_hits == 1u && st.digest_misses == 1u,
+        "second load must hit digest cache and keep hmac_loads/base_fp_loads == 1");
+
+  // 3. Same-mtime, same-size in-place overwrite of .mkkv MUST MISS digest cache and FAIL CLOSED!
+  {
+    const auto orig_mtime = fs::last_write_time(page_path);
+    std::vector<uint8_t> tampered = valid_mkkv;
+    tampered.back() ^= 0xFFu;
+    CHECK(tampered.size() == valid_mkkv.size(), "same-size tamper");
+    write_all_bytes(page_path, tampered.data(), tampered.size());
+    fs::last_write_time(page_path, orig_mtime);
+
+    MongrelKvRequest no_dig_req;
+    no_dig_req.page_path = "p1.mkkv";
+    no_dig_req.expected_is_oscar_rv_folded = true;
+    CHECK(!mongrelkv_load_and_stage(cfg, no_dig_req, out, err),
+          "same-mtime/same-size in-place .mkkv tamper MUST miss digest cache and fail closed");
+    // Restore original page
+    write_all_bytes(page_path, valid_mkkv.data(), valid_mkkv.size());
+    fs::last_write_time(page_path, orig_mtime);
+  }
+
+  // 4. Same-mtime overwrite of manifest to expired valid_to_ts MUST MISS and FAIL CLOSED!
+  {
+    const auto orig_mf_mtime = fs::last_write_time(mf_path);
+    write_text(mf_path, sign_mf("p1.mkkv", valid_mkkv, 1000));
+    fs::last_write_time(mf_path, orig_mf_mtime);
+    CHECK(!mongrelkv_load_and_stage(cfg, req, out, err),
+          "same-mtime expired manifest tamper MUST miss digest cache and fail closed");
+    write_text(mf_path, sign_mf("p1.mkkv", valid_mkkv, 0));
+    fs::last_write_time(mf_path, orig_mf_mtime);
+  }
+
+  // 5. Opt-in immutable_page_cache: hit skips disk, enforces tenant isolation & per-request checks, respects invalidate_caches()!
+  MongrelKvConfig icfg;
+  icfg.allowed_dirs.push_back(tmp.string());
+  icfg.hmac_key_file = key_file.string();
+  icfg.base_fingerprint_file = bfp_file.string();
+  icfg.immutable_page_cache = true;
+  icfg.immutable_cache_max_entries = 2u;
+
+  MongrelKvRequest ireq = req;
+  ireq.tenant_id = "tenant-alpha";
+  CHECK(mongrelkv_load_and_stage(icfg, ireq, out, err), "immutable load #1 failed: " + err);
+  CHECK(mongrelkv_host_cache_stats(icfg, st) && st.immutable_misses == 1u && st.immutable_hits == 0u,
+        "expected immutable miss on load #1");
+
+  // Remove page file from disk to prove load #2 serves strictly from opt-in immutable cache!
+  fs::remove(page_path, ec);
+  CHECK(mongrelkv_load_and_stage(icfg, ireq, out, err), "immutable load #2 hit failed: " + err);
+  CHECK(mongrelkv_host_cache_stats(icfg, st) && st.immutable_hits == 1u, "expected immutable hit on load #2");
+
+  // Per-request CRC32 mismatch MUST STILL fail closed on an immutable cache hit!
+  {
+    MongrelKvRequest bad_crc = ireq;
+    bad_crc.expected_crc32 = *ireq.expected_crc32 ^ 1u;
+    CHECK(!mongrelkv_load_and_stage(icfg, bad_crc, out, err),
+          "wrong expected_crc32 must fail closed even on immutable cache hit");
+  }
+  // Distinct tenant_id MUST MISS immutable cache (and fail because file was removed)!
+  {
+    MongrelKvRequest other_tenant = ireq;
+    other_tenant.tenant_id = "tenant-beta";
+    CHECK(!mongrelkv_load_and_stage(icfg, other_tenant, out, err),
+          "distinct tenant_id must NOT hit another tenant's immutable cache entry");
+  }
+  // invalidate_caches() clears immutable cache so same tenant now misses disk!
+  icfg.invalidate_caches();
+  CHECK(!mongrelkv_load_and_stage(icfg, ireq, out, err),
+        "after invalidate_caches(), missing file must fail closed");
+  // Restore file -> succeeds again and reloads HMAC/bfp cleanly!
+  write_all_bytes(page_path, valid_mkkv.data(), valid_mkkv.size());
+  CHECK(mongrelkv_load_and_stage(icfg, ireq, out, err), "reload after invalidate_caches() failed: " + err);
+
+  fs::remove_all(tmp, ec);
 }
 
 }  // namespace
@@ -1289,6 +1529,7 @@ int main() {
     std::printf("test_mongrelkv_core: running conformance + security suite against %s\n", conf.string().c_str());
     test_official_conformance(conf);
     test_security_adversarial(conf);
+    test_host_cache_safety_and_toctou(conf);
   } else {
     std::printf("test_mongrelkv_core: MONGRELKV_CONFORMANCE_DIR not found; ran native packer tests only\n");
   }

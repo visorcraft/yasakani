@@ -404,12 +404,7 @@ extern "C" YSKN_API int yskn_inject_mongrel_kv(yskn_engine* e, const uint8_t* wi
     if (!e->g4) {
       throw std::runtime_error("mongrelkv: unsupported architecture (yskn_inject_mongrel_kv supports Gemma 4 MKKV only)");
     }
-    yskn::core::StagedMongrelKv staged;
-    std::string err;
-    if (!yskn::core::mongrelkv_stage_wire_for_inject(wire_bytes, wire_len, pos_offset, captured_token_origin, staged, err)) {
-      throw std::runtime_error(err);
-    }
-    e->g4->inject_mongrel_kv(staged, out_n_tokens, out_swa_sparse);
+    e->g4->inject_mongrel_kv_wire(wire_bytes, wire_len, pos_offset, captured_token_origin, out_n_tokens, out_swa_sparse);
   )
 }
 

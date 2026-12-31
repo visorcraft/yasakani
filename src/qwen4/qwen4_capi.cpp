@@ -929,12 +929,7 @@ YSKN_Q4_API int32_t yskn_q4_inject_mongrel_kv(yskn_q4_engine* e,
       return set_err(YSKN_Q4_ERR_CUDA, std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce));
     }
     e->eng->clear_cancel();
-    yskn::core::StagedMongrelKv staged;
-    std::string err;
-    if (!yskn::core::mongrelkv_stage_wire_bytes(wire_bytes, wire_len, pos_offset, captured_token_origin, staged, err)) {
-      return set_err(YSKN_Q4_ERR_FORMAT, err);
-    }
-    e->eng->inject_mongrel_kv(staged, out_n_tokens);
+    e->eng->inject_mongrel_kv_wire(wire_bytes, wire_len, pos_offset, captured_token_origin, out_n_tokens);
     return YSKN_Q4_OK;
   } catch (const std::exception& ex) {
     return map_exception(ex);
