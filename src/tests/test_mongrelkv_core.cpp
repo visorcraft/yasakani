@@ -1181,6 +1181,101 @@ void test_raw_wire_staging_and_fast_packers_parity() {
   }
 }
 
+void test_scope_8_generic_global_30l_60l_e2b() {
+  auto build_scope8 = [](uint16_t ver, uint16_t n_kv, uint32_t n_tok, const std::vector<uint16_t>& lids,
+                         uint16_t hd, uint8_t v1_is_glob = 1u) {
+    auto w16 = [](std::vector<uint8_t>& b, uint16_t v) {
+      b.push_back(static_cast<uint8_t>(v & 0xFFu));
+      b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    };
+    auto w32 = [](std::vector<uint8_t>& b, uint32_t v) {
+      b.push_back(static_cast<uint8_t>(v & 0xFFu));
+      b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+      b.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+      b.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    };
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {'M', 'K', 'K', 'V'});
+    w16(out, ver);
+    out.push_back(8u);
+    out.push_back(ver == 1u ? 0u : 0xFFu);
+    w16(out, 0u);
+    w16(out, n_kv);
+    w32(out, n_tok);
+    w16(out, static_cast<uint16_t>(lids.size()));
+    w16(out, 0u);
+    const uint32_t dlen = n_tok * static_cast<uint32_t>(n_kv) * static_cast<uint32_t>(hd) * 2u;
+    for (uint16_t lid : lids) {
+      w16(out, lid);
+      w16(out, hd);
+      if (ver == 1u) {
+        out.push_back(v1_is_glob);
+        out.push_back(0u);
+      } else {
+        out.push_back(1u);
+        out.push_back(0u);
+        out.push_back(0u);
+        out.push_back(0u);
+      }
+      w32(out, dlen);
+      w32(out, dlen);
+      w32(out, 0u);
+      w32(out, 0u);
+      for (uint32_t i = 0; i < dlen * 2u; i += 2u) {
+        out.push_back(0x80u);
+        out.push_back(0x3Fu);
+      }
+    }
+    return out;
+  };
+
+  // Gemma 4 30L (2 global KV heads / 8 SWA), 60L (4 global / 16 SWA), E2B (1 global)
+  auto run_case = [&](const char* label, uint16_t ver, uint16_t gl_kvh, uint16_t sl_kvh,
+                      size_t total_layers, const std::vector<uint16_t>& gl_lids) {
+    const auto wire = build_scope8(ver, gl_kvh, 2u, gl_lids, 512u);
+    StagedMongrelKv staged;
+    std::string err;
+    CHECK(mongrelkv_stage_wire_bytes(wire.data(), wire.size(), /*pos_offset=*/16, /*captured_origin=*/0, staged, err),
+          std::string(label) + ": stage scope_id=8 failed: " + err);
+    CHECK(staged.format == MK_FORMAT_MKKV && !staged.mkkv.has_local_swa_layers &&
+              staged.mkkv.is_sparse_global_only && staged.mkkv.layers.size() == gl_lids.size(),
+          std::string(label) + ": scope_id=8 metadata mismatch");
+    std::vector<bool> sched(total_layers, false);
+    for (uint16_t lid : gl_lids) sched[lid] = true;
+    bool any_swa = false, any_uncov_swa = false;
+    CHECK(mongrelkv_validate_gemma4_coverage(staged.mkkv, sched, gl_kvh, 512u, sl_kvh, 256u, any_swa, any_uncov_swa,
+                                             err),
+          std::string(label) + ": coverage check failed: " + err);
+    CHECK(!any_swa && any_uncov_swa, std::string(label) + ": expected sparse global-only");
+    // Truncated global layer set (24L subset) MUST fail closed on 30L/60L!
+    if (gl_lids.size() > 4u) {
+      std::vector<uint16_t> sub(gl_lids.begin(), gl_lids.begin() + 4);
+      const auto wire_sub = build_scope8(ver, gl_kvh, 2u, sub, 512u);
+      StagedMongrelKv sub_staged;
+      CHECK(mongrelkv_stage_wire_bytes(wire_sub.data(), wire_sub.size(), 0, 0, sub_staged, err),
+            std::string(label) + ": stage sub failed");
+      CHECK(!mongrelkv_validate_gemma4_coverage(sub_staged.mkkv, sched, gl_kvh, 512u, sl_kvh, 256u, any_swa,
+                                                any_uncov_swa, err),
+            std::string(label) + ": incomplete global layers must fail closed");
+    }
+  };
+  run_case("gemma4-30L-v2", 2u, 2u, 8u, 30u, {5, 11, 17, 23, 29});
+  run_case("gemma4-60L-v1", 1u, 4u, 16u, 60u, {5, 11, 17, 23, 29, 35, 41, 47, 53, 59});
+  run_case("gemma4-E2B-v2", 2u, 1u, 1u, 15u, {4, 9, 14});
+
+  // Negative cases: non-ascending, v1 is_global=0, n_layers=0, n_layers=65
+  std::string err;
+  StagedMongrelKv bad_out;
+  for (const auto& bad : {
+           build_scope8(2u, 2u, 1u, {11, 5}, 64u),
+           build_scope8(1u, 2u, 1u, {5, 11}, 64u, 0u),
+           build_scope8(2u, 2u, 1u, {}, 64u),
+       }) {
+    CHECK(!mongrelkv_stage_wire_bytes(bad.data(), bad.size(), 0, 0, bad_out, err),
+          "invalid scope_id=8 page must fail closed");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1188,6 +1283,7 @@ int main() {
   test_raw_wire_staging_and_fast_packers_parity();
   test_native_packers_and_transposes();
   test_gemma4_coverage_and_qwen4_slot_indexing();
+  test_scope_8_generic_global_30l_60l_e2b();
   const fs::path conf = find_conformance_dir();
   if (!conf.empty()) {
     std::printf("test_mongrelkv_core: running conformance + security suite against %s\n", conf.string().c_str());

@@ -1227,6 +1227,43 @@ class TestMongrelKvHttpEndpoints(unittest.TestCase):
                     arch="gemma4",
                 )
 
+        # 9. scope_id = 8 ("generic_global") for Gemma 4 30L, 60L, E2B + negative cases
+        import struct
+
+        def _mk_scope8(ver: int, nkv: int, ntok: int, lids: list[int], hd: int, v1_glob: int = 1) -> bytes:
+            out = bytearray()
+            out.extend(struct.pack("<4sHBBHHIHH", b"MKKV", ver, 8, 0 if ver == 1 else 0xFF, 0, nkv, ntok, len(lids), 0))
+            dlen = ntok * nkv * hd * 2
+            payload = b"\x80\x3f" * (dlen // 2)
+            for lid in lids:
+                if ver == 1:
+                    out.extend(struct.pack("<HHBBIIII", lid, hd, v1_glob, 0, dlen, dlen, 0, 0))
+                else:
+                    out.extend(struct.pack("<HHBBBBIIII", lid, hd, 1, 0, 0, 0, dlen, dlen, 0, 0))
+                out.extend(payload)
+                out.extend(payload)
+            return bytes(out)
+
+        for ver, nkv, lids in (
+            (2, 2, [5, 11, 17, 23, 29]),
+            (1, 4, [5, 11, 17, 23, 29, 35, 41, 47, 53, 59]),
+            (2, 1, [4, 9, 14]),
+        ):
+            wire = _mk_scope8(ver, nkv, 2, lids, 512)
+            plan, _salt = mongrelkv.validate_mongrel_kv_request(
+                {"mongrel_kv": {"page_b64": base64.b64encode(wire).decode("ascii"), "pos_offset": 8}},
+                cfg,
+                arch="gemma4",
+            )
+            self.assertEqual(plan.fmt, "MKKV")
+        for bad, label in (
+            (_mk_scope8(2, 2, 1, [11, 5], 64), "non-ascending scope_id=8"),
+            (_mk_scope8(1, 2, 1, [5, 11], 64, v1_glob=0), "v1 is_global=0 scope_id=8"),
+            (_mk_scope8(2, 2, 1, [], 64), "empty n_layers=0 scope_id=8"),
+            (_mk_scope8(2, 2, 1, list(range(65)), 64), "n_layers=65 scope_id=8"),
+        ):
+            assert_rejects(bad, label)
+
 
 if __name__ == "__main__":
     unittest.main()

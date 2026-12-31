@@ -1232,7 +1232,139 @@ bool stage_decoded_wire(const uint8_t* raw, size_t raw_len, int64_t pos_offset, 
   out.format = mk_detect_format(raw, raw_len);
   if (out.format == MK_FORMAT_MKKV) {
     mk_mkkv_page_t page{};
-    const mk_status_t pst = mk_mkkv_parse(raw, raw_len, /*strict_bolt_geometry=*/0, &page);
+    mk_status_t pst = MK_OK;
+    if (raw_len >= MK_MKKV_HEADER_BYTES && std::memcmp(raw, "MKKV", 4u) == 0 && raw[6u] == 8u) {
+      // Canonical scope_id = 8 ("generic_global"): 1..=64 strictly ascending global layers,
+      // v1 requires is_global==1, has_local=false; legacy scopes 0..=7 stay untouched via mk_mkkv_parse.
+      if (raw_len > MK_MAX_PAGE_BYTES) {
+        pst = MK_ERR_SIZE_LIMIT;
+      } else {
+        const auto rd32 = [](const uint8_t* p) noexcept -> uint32_t {
+          return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+                 (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+        };
+        const uint16_t version = read_u16_le(raw + 4u);
+        const uint8_t quant_byte = raw[7u];
+        const uint16_t group_size = read_u16_le(raw + 8u);
+        const uint16_t n_kv_heads = read_u16_le(raw + 10u);
+        const uint32_t n_tokens = rd32(raw + 12u);
+        const uint16_t n_layers = read_u16_le(raw + 16u);
+        const uint16_t flags = read_u16_le(raw + 18u);
+        mk_mkkv_quant_t page_quant = MK_MKKV_QUANT_BF16;
+        uint8_t is_mixed_v2 = 0u;
+        size_t desc_bytes = 0u;
+        if (flags != 0u) {
+          pst = MK_ERR_BAD_FLAGS;
+        } else if (n_tokens == 0u || n_kv_heads == 0u || n_layers == 0u || n_layers > 64u) {
+          pst = MK_ERR_BAD_HEADER;
+        } else if (version == MK_MKKV_VERSION_V1) {
+          if (quant_byte == 0u) page_quant = MK_MKKV_QUANT_BF16;
+          else if (quant_byte == 1u) page_quant = MK_MKKV_QUANT_INT8_G32;
+          else if (quant_byte == 2u) page_quant = MK_MKKV_QUANT_INT4_G32;
+          else pst = MK_ERR_BAD_QUANT;
+          const uint16_t exp_gs = (page_quant == MK_MKKV_QUANT_BF16) ? 0u : MK_MKKV_GROUP_SIZE;
+          if (pst == MK_OK && group_size != exp_gs) pst = MK_ERR_BAD_HEADER;
+          desc_bytes = MK_MKKV_V1_LAYER_DESC_BYTES;
+        } else if (version == MK_MKKV_VERSION_V2) {
+          if (quant_byte != MK_MKKV_QUANT_MIXED_V2) pst = MK_ERR_BAD_QUANT;
+          else if (group_size != 0u) pst = MK_ERR_BAD_HEADER;
+          is_mixed_v2 = 1u;
+          desc_bytes = MK_MKKV_V2_LAYER_DESC_BYTES;
+        } else {
+          pst = MK_ERR_UNSUPPORTED_VERSION;
+        }
+        if (pst == MK_OK) {
+          auto* layers = static_cast<mk_mkkv_layer_view_t*>(std::calloc(n_layers, sizeof(mk_mkkv_layer_view_t)));
+          if (layers == nullptr) {
+            pst = MK_ERR_ALLOC;
+          } else {
+            size_t pos = MK_MKKV_HEADER_BYTES;
+            uint64_t expanded_fp32 = 0u;
+            uint16_t prev_lid = 0u;
+            for (uint16_t i = 0u; i < n_layers && pst == MK_OK; ++i) {
+              if (desc_bytes > raw_len - pos) { pst = MK_ERR_TRUNCATED; break; }
+              const uint8_t* d = raw + pos;
+              pos += desc_bytes;
+              const uint16_t lid = read_u16_le(d);
+              const uint16_t head_dim = read_u16_le(d + 2u);
+              if ((i > 0u && lid <= prev_lid) || head_dim == 0u) { pst = MK_ERR_BAD_HEADER; break; }
+              prev_lid = lid;
+              mk_mkkv_quant_t lq = page_quant;
+              uint32_t k_len = 0u, v_len = 0u, ks_len = 0u, vs_len = 0u;
+              if (version == MK_MKKV_VERSION_V1) {
+                if (d[4u] != 1u) { pst = MK_ERR_BAD_HEADER; break; }
+                if (d[5u] != 0u) { pst = MK_ERR_BAD_FLAGS; break; }
+                k_len = rd32(d + 6u);
+                v_len = rd32(d + 10u);
+                ks_len = rd32(d + 14u);
+                vs_len = rd32(d + 18u);
+              } else {
+                if (d[4u] == 1u) lq = MK_MKKV_QUANT_BF16;
+                else if (d[4u] == 2u) lq = MK_MKKV_QUANT_INT8_G32;
+                else if (d[4u] == 3u) lq = MK_MKKV_QUANT_INT4_G32;
+                else { pst = MK_ERR_BAD_QUANT; break; }
+                const uint8_t exp_gs = (lq == MK_MKKV_QUANT_BF16) ? 0u : static_cast<uint8_t>(MK_MKKV_GROUP_SIZE);
+                if (d[5u] != exp_gs) { pst = MK_ERR_BAD_HEADER; break; }
+                if (d[6u] != 0u || d[7u] != 0u) { pst = MK_ERR_BAD_FLAGS; break; }
+                k_len = rd32(d + 8u);
+                v_len = rd32(d + 12u);
+                ks_len = rd32(d + 16u);
+                vs_len = rd32(d + 20u);
+              }
+              const uint64_t n_el64 = static_cast<uint64_t>(n_tokens) * n_kv_heads * head_dim;
+              if (n_el64 == 0u || n_el64 > MK_MAX_PAGE_BYTES / 8u) { pst = MK_ERR_SIZE_LIMIT; break; }
+              const uint64_t layer_fp32 = n_el64 * 8u;
+              if (layer_fp32 > MK_MAX_PAGE_BYTES - expanded_fp32) { pst = MK_ERR_SIZE_LIMIT; break; }
+              expanded_fp32 += layer_fp32;
+              const size_t n_el = static_cast<size_t>(n_el64);
+              size_t exp_dlen = 0u, exp_slen = 0u;
+              if (lq == MK_MKKV_QUANT_BF16) {
+                exp_dlen = n_el * 2u;
+              } else {
+                if ((head_dim % 32u) != 0u) { pst = MK_ERR_BAD_HEADER; break; }
+                exp_slen = (n_el / 32u) * 2u;
+                if (lq == MK_MKKV_QUANT_INT8_G32) {
+                  exp_dlen = n_el;
+                } else {
+                  if ((n_el % 2u) != 0u) { pst = MK_ERR_BAD_HEADER; break; }
+                  exp_dlen = n_el / 2u;
+                }
+              }
+              if (k_len != exp_dlen || v_len != exp_dlen || ks_len != exp_slen || vs_len != exp_slen) {
+                pst = MK_ERR_BAD_HEADER;
+                break;
+              }
+              const size_t need = exp_dlen * 2u + exp_slen * 2u;
+              if (need > raw_len - pos) { pst = MK_ERR_TRUNCATED; break; }
+              layers[i].layer_id = lid;
+              layers[i].head_dim = head_dim;
+              layers[i].is_global = 1u;
+              layers[i].quant = lq;
+              layers[i].k_data = raw + pos; layers[i].k_data_len = exp_dlen; pos += exp_dlen;
+              layers[i].v_data = raw + pos; layers[i].v_data_len = exp_dlen; pos += exp_dlen;
+              layers[i].k_scales_f16 = exp_slen ? (raw + pos) : nullptr; layers[i].k_scales_len = exp_slen; pos += exp_slen;
+              layers[i].v_scales_f16 = exp_slen ? (raw + pos) : nullptr; layers[i].v_scales_len = exp_slen; pos += exp_slen;
+            }
+            if (pst == MK_OK && pos != raw_len) pst = MK_ERR_TRAILING_BYTES;
+            if (pst == MK_OK) {
+              page.version = version;
+              page.scope = static_cast<mk_mkkv_scope_t>(8);
+              page.page_quant = page_quant;
+              page.group_size = group_size;
+              page.n_kv_heads = n_kv_heads;
+              page.n_tokens = n_tokens;
+              page.n_layers = n_layers;
+              page.is_mixed_v2 = is_mixed_v2;
+              page.layers = layers;
+            } else {
+              std::free(layers);
+            }
+          }
+        }
+      }
+    } else {
+      pst = mk_mkkv_parse(raw, raw_len, /*strict_bolt_geometry=*/0, &page);
+    }
     if (pst != MK_OK) {
       err = std::string("mongrelkv: invalid MKKV page (") + mk_status_str(pst) + ")";
       return false;

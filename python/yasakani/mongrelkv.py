@@ -174,14 +174,23 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
         )
     if flags != 0:
         raise mk_sec.MongrelKVValidationError(f"Unsupported non-zero MKKV flags 0x{flags:04x}")
-    if scope_id not in mk_mkkv.WIRE_ID_TO_SCOPE:
-        raise mk_sec.MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
-    scope = mk_mkkv.WIRE_ID_TO_SCOPE[scope_id]
-    exp_layers = mk_mkkv.SCOPE_LAYERS[scope]
-    if n_layers != len(exp_layers):
-        raise mk_sec.MongrelKVValidationError(
-            f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
-        )
+    is_generic_global = scope_id == 8
+    if is_generic_global:
+        scope = "generic_global"
+        if n_layers < 1 or n_layers > 64:
+            raise mk_sec.MongrelKVValidationError(
+                f"MKKV generic_global n_layers ({n_layers}) must be in 1..=64"
+            )
+        exp_layers = None
+    else:
+        if scope_id not in mk_mkkv.WIRE_ID_TO_SCOPE:
+            raise mk_sec.MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
+        scope = mk_mkkv.WIRE_ID_TO_SCOPE[scope_id]
+        exp_layers = mk_mkkv.SCOPE_LAYERS[scope]
+        if n_layers != len(exp_layers):
+            raise mk_sec.MongrelKVValidationError(
+                f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
+            )
     if n_tokens == 0 or n_kv_heads == 0:
         raise mk_sec.MongrelKVValidationError(
             f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}"
@@ -244,7 +253,8 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
         if lq != KvQuantKind.INT4_G32:
             raise mk_sec.MongrelKVValidationError(f"Unsupported MKKV quant kind {lq!r}")
 
-    for idx, exp_lid in enumerate(exp_layers):
+    prev_lid = -1
+    for idx in range(n_layers):
         if pos + desc_size > len(raw_blob):
             raise mk_sec.MongrelKVValidationError(f"MKKV truncated layer descriptor at index {idx}")
         if not is_mixed_v2:
@@ -255,11 +265,19 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
                 raise mk_sec.MongrelKVValidationError(f"MKKV v1 invalid is_global byte {is_glob_b}")
             if res != 0:
                 raise mk_sec.MongrelKVValidationError(f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}")
-            exp_glob = mk_mkkv.is_global_layer(exp_lid)
-            if (is_glob_b == 1) != exp_glob:
-                raise mk_sec.MongrelKVValidationError(
-                    f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
-                )
+            if is_generic_global:
+                if is_glob_b != 1:
+                    raise mk_sec.MongrelKVValidationError(
+                        f"MKKV v1 generic_global layer {lid} requires is_global=1, got {is_glob_b}"
+                    )
+                exp_glob = True
+            else:
+                exp_lid = exp_layers[idx]
+                exp_glob = mk_mkkv.is_global_layer(exp_lid)
+                if (is_glob_b == 1) != exp_glob:
+                    raise mk_sec.MongrelKVValidationError(
+                        f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
+                    )
             lq = page_quant
         else:
             lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = struct.unpack_from(
@@ -274,13 +292,21 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
                 raise mk_sec.MongrelKVValidationError(
                     f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})"
                 )
-            exp_glob = mk_mkkv.is_global_layer(exp_lid)
+            exp_glob = True if is_generic_global else mk_mkkv.is_global_layer(exp_layers[idx])
         pos += desc_size
 
-        if lid != exp_lid:
-            raise mk_sec.MongrelKVValidationError(
-                f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
-            )
+        if is_generic_global:
+            if lid <= prev_lid:
+                raise mk_sec.MongrelKVValidationError(
+                    f"MKKV generic_global layer[{idx}] id ({lid}) must be strictly ascending after {prev_lid}"
+                )
+            prev_lid = lid
+        else:
+            exp_lid = exp_layers[idx]
+            if lid != exp_lid:
+                raise mk_sec.MongrelKVValidationError(
+                    f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
+                )
         exp_data_len, exp_scales_len = mk_mkkv._expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
         if k_len != exp_data_len or v_len != exp_data_len:
             raise mk_sec.MongrelKVValidationError(
