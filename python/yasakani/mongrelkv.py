@@ -319,9 +319,14 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
     resolve_decoded = getattr(mk_sec, "resolve_max_decoded_bytes", None)
     max_decoded = int(resolve_decoded()) if callable(resolve_decoded) else int(mk_sec.MAX_DECODED_BYTES)
     if len(raw_blob) > max_blob:
+        hard_max = int(getattr(mk_sec, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if len(raw_blob) > hard_max
+            else f"set MONGRELKV_MAX_BLOB_BYTES to at least {len(raw_blob)} to override"
+        )
         raise mk_sec.MongrelKVValidationError(
-            f"MKKV blob length {len(raw_blob)} exceeds {max_blob} bytes "
-            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
+            f"MKKV blob length {len(raw_blob)} exceeds {max_blob} bytes ({hint})"
         )
     if len(raw_blob) < mk_mkkv.MKKV_HEADER_BYTES:
         raise mk_sec.MongrelKVValidationError(
@@ -492,20 +497,32 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
                 f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
             )
         total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
-        if total_decoded_bytes > max_decoded:
-            raise mk_sec.MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes "
-                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
-            )
         k_start = pos
         v_start = k_start + k_len
         ks_start = v_start + v_len
         vs_start = ks_start + ks_len
         pos = vs_start + vs_len
+        layers.append((lid, hd, exp_glob, lq, k_start, v_start, ks_start, vs_start, pos))
 
+    if pos != len(raw_blob):
+        raise mk_sec.MongrelKVValidationError(
+            f"MKKV trailing bytes after payload: {len(raw_blob) - pos} unexpected byte(s)"
+        )
+    if total_decoded_bytes > max_decoded:
+        hard_max = int(getattr(mk_sec, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if total_decoded_bytes > hard_max
+            else f"set MONGRELKV_MAX_DECODED_BYTES to at least {total_decoded_bytes} to override"
+        )
+        raise mk_sec.MongrelKVValidationError(
+            f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes ({hint})"
+        )
+    validated_layers = []
+    for lid, hd, exp_glob, lq, k_start, v_start, ks_start, vs_start, end_pos in layers:
         _validate_tensor_slice(mv[k_start:v_start], mv[ks_start:vs_start], lq)
-        _validate_tensor_slice(mv[v_start:ks_start], mv[vs_start:pos], lq)
-        layers.append(
+        _validate_tensor_slice(mv[v_start:ks_start], mv[vs_start:end_pos], lq)
+        validated_layers.append(
             mk_mkkv.MongrelKVLayer(
                 layer_id=lid,
                 head_dim=hd,
@@ -515,11 +532,7 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
                 v=_EMPTY_F32,
             )
         )
-
-    if pos != len(raw_blob):
-        raise mk_sec.MongrelKVValidationError(
-            f"MKKV trailing bytes after payload: {len(raw_blob) - pos} unexpected byte(s)"
-        )
+    layers = validated_layers
 
     return mk_mkkv.MongrelKVPage(
         version=version,
