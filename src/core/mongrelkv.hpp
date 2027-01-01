@@ -15,7 +15,7 @@
 
 namespace yskn::core {
 
-constexpr size_t kMongrelKvMaxPageBytes = 256u * 1024u * 1024u;
+constexpr size_t kMongrelKvMaxPageBytes = 1024ull * 1024ull * 1024ull;
 constexpr size_t kMongrelKvMaxInlineBytes = 32u * 1024u * 1024u;
 constexpr size_t kMongrelKvMaxManifestBytes = 4u * 1024u * 1024u;
 

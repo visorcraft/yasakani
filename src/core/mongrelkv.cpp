@@ -1238,7 +1238,23 @@ bool stage_decoded_wire(const uint8_t* raw, size_t raw_len, int64_t pos_offset, 
     if (raw_len >= MK_MKKV_HEADER_BYTES && std::memcmp(raw, "MKKV", 4u) == 0 && raw[6u] == 8u) {
       // Canonical scope_id = 8 ("generic_global"): 1..=64 strictly ascending global layers,
       // v1 requires is_global==1, has_local=false; legacy scopes 0..=7 stay untouched via mk_mkkv_parse.
-      if (raw_len > MK_MAX_PAGE_BYTES) {
+      size_t max_blob_bytes = static_cast<size_t>(1024ull * 1024ull * 1024ull);
+      uint64_t max_decoded_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+#ifdef MK_MAX_DECODED_BYTES
+      {
+        size_t mb = 0u, md = 0u;
+        mk_status_t lst = mk_resolve_max_page_bytes(&mb);
+        if (lst == MK_OK) lst = mk_resolve_max_decoded_bytes(&md);
+        if (lst != MK_OK) {
+          pst = lst;
+        } else {
+          max_blob_bytes = mb;
+          max_decoded_bytes = static_cast<uint64_t>(md);
+        }
+      }
+#endif
+      if (pst != MK_OK) {
+      } else if (raw_len > max_blob_bytes) {
         pst = MK_ERR_SIZE_LIMIT;
       } else {
         const auto rd32 = [](const uint8_t* p) noexcept -> uint32_t {
@@ -1314,9 +1330,9 @@ bool stage_decoded_wire(const uint8_t* raw, size_t raw_len, int64_t pos_offset, 
                 vs_len = rd32(d + 20u);
               }
               const uint64_t n_el64 = static_cast<uint64_t>(n_tokens) * n_kv_heads * head_dim;
-              if (n_el64 == 0u || n_el64 > MK_MAX_PAGE_BYTES / 8u) { pst = MK_ERR_SIZE_LIMIT; break; }
+              if (n_el64 == 0u || n_el64 > max_decoded_bytes / 8u) { pst = MK_ERR_SIZE_LIMIT; break; }
               const uint64_t layer_fp32 = n_el64 * 8u;
-              if (layer_fp32 > MK_MAX_PAGE_BYTES - expanded_fp32) { pst = MK_ERR_SIZE_LIMIT; break; }
+              if (layer_fp32 > max_decoded_bytes - expanded_fp32) { pst = MK_ERR_SIZE_LIMIT; break; }
               expanded_fp32 += layer_fp32;
               const size_t n_el = static_cast<size_t>(n_el64);
               size_t exp_dlen = 0u, exp_slen = 0u;

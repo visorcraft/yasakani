@@ -34,7 +34,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX8_RE = re.compile(r"^(?:0x)?[0-9a-f]{1,8}$")
 _MAX_SALT_BYTES = 256
 _MAX_INLINE_BYTES_DEFAULT = 32 * 1024 * 1024
-_MAX_PAGE_BYTES_DEFAULT = 256 * 1024 * 1024
+_MAX_PAGE_BYTES_DEFAULT = 1024 * 1024 * 1024
 _MAX_JSON_SIDE_BYTES = 4 * 1024 * 1024
 _DEFAULT_DIGEST_CACHE_ENTRIES = 512
 _DEFAULT_DIGEST_CACHE_BYTES = 64 * 1024 * 1024
@@ -314,9 +314,14 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
     vectorized finiteness/canonicality check directly over zero-copy memoryview slices,
     returning a lightweight ``MongrelKVPage`` whose metadata matches ``parse_mkkv`` identically.
     """
-    if len(raw_blob) > mk_sec.MAX_MONGREL_KV_BLOB_BYTES:
+    resolve_blob = getattr(mk_sec, "resolve_max_blob_bytes", None)
+    max_blob = int(resolve_blob()) if callable(resolve_blob) else int(mk_sec.MAX_MONGREL_KV_BLOB_BYTES)
+    resolve_decoded = getattr(mk_sec, "resolve_max_decoded_bytes", None)
+    max_decoded = int(resolve_decoded()) if callable(resolve_decoded) else int(mk_sec.MAX_DECODED_BYTES)
+    if len(raw_blob) > max_blob:
         raise mk_sec.MongrelKVValidationError(
-            f"MKKV blob length {len(raw_blob)} exceeds {mk_sec.MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            f"MKKV blob length {len(raw_blob)} exceeds {max_blob} bytes "
+            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
         )
     if len(raw_blob) < mk_mkkv.MKKV_HEADER_BYTES:
         raise mk_sec.MongrelKVValidationError(
@@ -487,9 +492,10 @@ def _validate_mkkv_no_dequant(raw_blob: bytes, mk_mkkv: Any, mk_sec: Any) -> Any
                 f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
             )
         total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
-        if total_decoded_bytes > mk_sec.MAX_DECODED_BYTES:
+        if total_decoded_bytes > max_decoded:
             raise mk_sec.MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {mk_sec.MAX_DECODED_BYTES} bytes"
+                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes "
+                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
             )
         k_start = pos
         v_start = k_start + k_len
